@@ -27,7 +27,7 @@ import {
 import type { AgentRecord } from "../../types.ts";
 import { SHORT_ID_LENGTH, statusLabel } from "../../types.ts";
 import { ConversationViewer } from "../conversation-viewer.ts";
-import { viewerToolDisplay, viewerPresentation } from "../tool-display.ts";
+import { viewerToolDisplay, viewerPresentation, toolImageSettings } from "../tool-display.ts";
 import { getDisplayName, agentBulletPrefix, formatMs } from "../format.ts";
 import { plainText } from "../sanitize.ts";
 import { SEPARATOR_ID, buildSelectListTheme, createDelegatingComponent, installSeparatorSkip } from "./helpers.ts";
@@ -60,7 +60,7 @@ async function showConversationViewer(ctx: ExtensionCommandContext, record: Agen
       const viewer = new ConversationViewer(tui, record.execution.session!, record, theme, done, {
         ...agentViewerControls(ctx, manager, record),
         keybindings: kb,
-        toolDisplay: viewerToolDisplay(ctx, manager, record.id),
+        toolDisplay: { ...viewerToolDisplay(ctx, manager, record.id), ...toolImageSettings(ctx) },
         ...viewerPresentation(getStore()),
       });
       viewer.setModelDisplayStyle(getStore().agent.modelDisplayStyle);

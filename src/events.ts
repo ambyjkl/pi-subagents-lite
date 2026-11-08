@@ -9,7 +9,7 @@ import { AgentManager } from "./agents/agent-manager.ts";
 import { AgentWidget, type UICtx } from "./ui/agent-widget.ts";
 import { ConversationViewer } from "./ui/conversation-viewer.ts";
 import { agentViewerControls } from "./ui/steer-input.ts";
-import { viewerToolDisplay, viewerPresentation } from "./ui/tool-display.ts";
+import { viewerToolDisplay, viewerPresentation, toolImageSettings } from "./ui/tool-display.ts";
 import { SpawnCoordinator } from "./spawn/spawn-coordinator.ts";
 import { toolCallListener } from "./agents/tool-execution.ts";
 import { invalidateAgentRow, cleanupInvalidations } from "./ui/renderer.ts";
@@ -121,7 +121,7 @@ async function openViewer(ctx: ExtensionContext, record: AgentRecord | null): Pr
       const viewer = new ConversationViewer(tui, record.execution.session!, record, theme, done, {
         ...agentViewerControls(ctx, manager, record),
         keybindings: kb,
-        toolDisplay: viewerToolDisplay(ctx, manager, record.id),
+        toolDisplay: { ...viewerToolDisplay(ctx, manager, record.id), ...toolImageSettings(ctx) },
         ...viewerPresentation(getStore()),
       });
       viewer.setModelDisplayStyle(getStore().agent.modelDisplayStyle);
