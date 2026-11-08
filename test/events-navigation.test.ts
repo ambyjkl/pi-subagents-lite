@@ -25,6 +25,9 @@ const mockIsKeyRelease = vi.fn<(data: string) => boolean>(() => false);
 /** Options of every ConversationViewer the entry points construct. Their rendering is
  * pinned in the viewer's own suite; here only what the composition root passes matters. */
 const viewerOptions: ConversationViewerOptions[] = [];
+vi.mock("../src/pi-settings.js", () => ({
+  getPiImageSettings: () => ({ showImages: true, imageWidthCells: 60 }),
+}));
 
 const mockManager = {
   listAgents: vi.fn(() => []),
@@ -253,7 +256,11 @@ describe("navigation key handler (createNavInputHandler)", () => {
           factory({ terminal: { rows: 40, cols: 120 }, requestRender: vi.fn() }, {}, undefined, () => {});
         },
       );
-      const viewerCtx = asExtensionContext({ ui: { ...ctx.ui, custom, notify: vi.fn() } });
+      const viewerCtx = asExtensionContext({
+        cwd: "/project",
+        isProjectTrusted: () => false,
+        ui: { ...ctx.ui, custom, notify: vi.fn() },
+      });
 
       createNavInputHandler(viewerCtx)("some_data");
       await vi.runAllTimersAsync(); // openViewer awaits ctx.ui.custom
