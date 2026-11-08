@@ -47,6 +47,14 @@ import { plainText } from "./sanitize.ts";
 import { formatCallLine, keepsResultTail, nestedCallLine } from "./pi-call-line.ts";
 import { overlayViewportRows } from "./overlay.ts";
 import { createViewerKeys, keyLabel, type ViewerKeybindings, type ViewerKeys } from "./viewer-keys.ts";
+import {
+  cropKittyImageLine,
+  imageBlocksOf,
+  isKittyImageLine,
+  ToolImages,
+  type ImageSpan,
+  type ToolImageOptions,
+} from "./viewer-images.ts";
 
 /** Fixed chrome excluding header rows: top border, two separators, footer and bottom border. */
 const CHROME_LINES_BASE = 5;
@@ -89,7 +97,7 @@ function userText(msg: any): string {
 }
 
 /** Optional wiring for tool-call display: timing seeds and the global collapsed/expanded flag. */
-export interface ToolDisplayOptions {
+export interface ToolDisplayOptions extends ToolImageOptions {
   /**
    * Start time of an executing tool call, for calls already running when the
    * viewer opened (their `tool_execution_start` was never seen). Omitted -> no timing for those.
@@ -315,7 +323,7 @@ function nestedDuration(ms: number | undefined): string {
  * above renumbering the layout cannot rename it. A normal call keeps the block its message cached with.
  */
 type CompactEntry =
-  | { kind: "rows"; rows: string[]; blocks: ToolBlock[]; reply?: true }
+  | { kind: "rows"; rows: string[]; blocks: ToolBlock[]; images: ImageSpan[]; reply?: true }
   | { kind: "normal-call"; call: ResolvedToolCall; cachedBlock?: string[]; indent: number }
   | { kind: "compact-call"; call: ResolvedToolCall; indent: number }
   | { kind: "run"; id: string; calls: ResolvedToolCall[]; indent: number }
@@ -335,6 +343,8 @@ interface CachedMessage {
   rows: string[];
   blocks: ToolBlock[];
   calls: (string[] | undefined)[];
+  /** Drawn images, relative to the first row of `rows`. */
+  images: ImageSpan[];
 }
 
 /** Whether this entry is an assistant's text reply, the boundary that makes earlier calls old. */
@@ -407,9 +417,10 @@ export class ConversationViewer implements Component {
   /** Cached paint per message index - avoids re-rendering unchanged messages and their call blocks. */
   private messageCache = new Map<number, CachedMessage>();
   /** Message count and width of the last cache population. Mismatch → stale. */
-  private cacheMeta: { count: number; width: number; messagesRef: any[] | undefined } = {
+  private cacheMeta: { count: number; width: number; termRows: number; messagesRef: any[] | undefined } = {
     count: 0,
     width: 0,
+    termRows: 0,
     messagesRef: undefined,
   };
   /** Cached transcript rows; streaming rows are built separately for the visible window. */
@@ -469,6 +480,9 @@ export class ConversationViewer implements Component {
    * line. Undefined until something has been rendered.
    */
   private clickOrigin: { topRow: number; firstLine: number; rows: number } | undefined;
+  /** Drawn images in `cachedContentLines` coordinates. */
+  private imageSpans: ImageSpan[] = [];
+  private toolImages: ToolImages;
   /** Thinking visibility: starts with pi's setting, toggled locally with pi's `app.thinking.toggle` key. */
   private thinkingVisible: boolean;
   /** Compact presentation, fixed at open: summarized call runs, no result bodies and no hidden thinking. */
@@ -503,6 +517,7 @@ export class ConversationViewer implements Component {
     this.ungroupedTools = new Set(options.ungroupedTools ?? []);
     this.statsVisibility = options.statsVisibility ?? {};
     this.modelThinkingPlacement = options.modelThinkingPlacement ?? "header";
+    this.toolImages = new ToolImages(this.toolDisplay, (text) => this.theme.fg("toolOutput", text));
     this.keys = createViewerKeys(options.keybindings);
     this.toolsExpanded = this.toolDisplay.isExpanded?.() ?? false;
     this.seedRunningToolCalls();
@@ -757,15 +772,24 @@ export class ConversationViewer implements Component {
     // Leave room for the inset even when a deeply nested row is short on width.
     const inset = Math.min(indent, Math.max(0, width - 8));
     const blocks: ToolBlock[] = [];
-    const rows = this.insetRows(this.renderMessage(msg, width - inset, toolResults, blocks), inset);
+    const drawn: ImageSpan[] = [];
+    const rows = this.insetRows(this.renderMessage(msg, width - inset, toolResults, blocks, drawn), inset);
+    const images = drawn.map((span) => this.insetSpan(span, inset));
     const calls = this.compactToolCalls
       ? callsOfMessage(msg, this.nodeStates, toolResults, this.toolPartialCalls).map((call) =>
           this.keepsWhole(call) ? this.insetRows(this.renderToolCall(call, width - inset), inset) : undefined,
         )
       : [];
-    const cached: CachedMessage = { rows, blocks, calls };
+    const cached: CachedMessage = { rows, blocks, calls, images };
     this.messageCache.set(index, cached);
     return cached;
+  }
+
+  /** The span of an image painted inside an inset message: the rows it is re-placed into keep the inset. */
+  private insetSpan(span: ImageSpan, inset: number): ImageSpan {
+    if (inset === 0) return span;
+    const prefix = " ".repeat(inset);
+    return { ...span, makeRow: (text) => prefix + span.makeRow(text), placeholder: prefix + span.placeholder };
   }
 
   private insetRows(rows: string[], inset: number): string[] {
@@ -802,6 +826,7 @@ export class ConversationViewer implements Component {
     width: number,
     toolResults: Map<string, ToolResultStatus>,
     blocks: ToolBlock[],
+    images: ImageSpan[],
   ): string[] {
     switch (msg.role) {
       case "user":
@@ -813,7 +838,7 @@ export class ConversationViewer implements Component {
       case "assistant":
       case "turn":
         // A source's own turn is an assistant message's content, with no model metadata attached to it.
-        return this.renderAssistantMessage(msg, width, toolResults, blocks);
+        return this.renderAssistantMessage(msg, width, toolResults, blocks, images);
       case "toolResult":
         // A standalone result message paints nothing: its text reaches the frame inside its call's
         // block, and compact mode paints no such block content at all.
@@ -1081,10 +1106,12 @@ export class ConversationViewer implements Component {
     // the pointer even when auto-scroll or streaming moved the window.
     this.clickOrigin = { topRow: lines.length, firstLine: visibleStart, rows: viewportHeight };
 
+    const visible: string[] = [];
     for (let i = visibleStart; i < visibleStart + viewportHeight; i++) {
-      const text = i < history.length ? history[i] : streaming[i - history.length];
-      lines.push(row(text ?? ""));
+      visible.push((i < history.length ? history[i] : streaming[i - history.length]) ?? "");
     }
+    this.cropClippedImages(visible, visibleStart);
+    for (const text of visible) lines.push(row(text));
 
     // Footer
     lines.push(hrMid);
@@ -1143,6 +1170,26 @@ export class ConversationViewer implements Component {
     lines.push(hrBot);
 
     return lines;
+  }
+
+  /**
+   * Re-place images that are only partly in the window: drawn whole from their
+   * anchor row they would spill over the header, footer or border, and with the
+   * anchor row scrolled off they would vanish. The visible rows are cropped
+   * (see `cropKittyImageLine`), anchored at the window's first row of the image.
+   */
+  private cropClippedImages(visible: string[], offset: number): void {
+    const end = offset + visible.length;
+    for (const span of this.imageSpans) {
+      const spanEnd = span.start + span.rows;
+      if (spanEnd <= offset || span.start >= end) continue;
+      if (span.start >= offset && spanEnd <= end) continue;
+      const first = Math.max(span.start, offset);
+      const last = Math.min(spanEnd, end);
+      const cropped = cropKittyImageLine(span.line, span.rows, first - span.start, last - first);
+      for (let i = first; i < last; i++) visible[i - offset] = span.blank;
+      visible[first - offset] = cropped ? span.makeRow(cropped) : span.placeholder;
+    }
   }
 
   /** The record's session is the capability flag: steering, thinking blocks and tool calls exist only behind one. */
@@ -1204,7 +1251,8 @@ export class ConversationViewer implements Component {
     this.invalidatePaint();
     this.clickOrigin = undefined; // no frame on screen, so the rows its blocks were mapped to are gone
     this.nodeBlocks = [];
-    this.cacheMeta = { count: 0, width: 0, messagesRef: undefined };
+    this.cacheMeta = { count: 0, width: 0, termRows: 0, messagesRef: undefined };
+    this.toolImages.invalidate();
   }
 
   dispose(): void {
@@ -1270,7 +1318,7 @@ export class ConversationViewer implements Component {
 
   /** Record the messages array reference so array replacement (e.g. compaction) is detected. */
   private updateCacheMeta(messages: any[], width: number): void {
-    this.cacheMeta = { count: messages.length, width, messagesRef: messages };
+    this.cacheMeta = { count: messages.length, width, termRows: this.tui.terminal.rows, messagesRef: messages };
     this.cachedHistoryLines = undefined;
   }
 
@@ -1297,6 +1345,7 @@ export class ConversationViewer implements Component {
     width: number,
     toolResults: Map<string, ToolResultStatus>,
     blocks: ToolBlock[],
+    images: ImageSpan[],
   ): string[] {
     const th = this.theme;
     const lines: string[] = [];
@@ -1332,7 +1381,7 @@ export class ConversationViewer implements Component {
     // blocks of the calls that layout keeps whole beside these rows rather than inside them.
     if (this.compactToolCalls) return lines;
     for (const tc of callsOfMessage(msg, this.nodeStates, toolResults, this.toolPartialCalls)) {
-      this.appendCallBlock(tc, width, lines, blocks);
+      this.appendCallBlock(tc, width, lines, blocks, undefined, 0, images);
     }
     return lines;
   }
@@ -1349,10 +1398,12 @@ export class ConversationViewer implements Component {
     blocks: ToolBlock[],
     cached?: string[],
     indent = 0,
+    images?: ImageSpan[],
   ): void {
     const start = lines.length;
     const inset = Math.min(indent, Math.max(0, width - 8));
     lines.push(...(cached ?? this.insetRows(this.renderToolCall(tc, width - inset), inset)));
+    lines.push(...this.imageRows(tc.id, tc.result, width - inset, lines.length, images, inset));
     // A settled call or one with nested calls has its own block to toggle; a plain call has none.
     if (tc.id && (tc.result !== undefined || tc.nested.length > 0)) {
       blocks.push({ id: tc.id, start, end: lines.length });
@@ -1373,7 +1424,12 @@ export class ConversationViewer implements Component {
     if (!this.compactToolCalls) {
       inner.push(
         ...this.bodyRows(
-          this.bodyLines(resultText(result?.content), width - 2, expanded, keepsResultTail(tc.name)),
+          this.bodyLines(
+            [resultText(result?.content), ...this.imageIndicators(result?.content)].filter(Boolean).join("\n"),
+            width - 2,
+            expanded,
+            keepsResultTail(tc.name),
+          ),
           bg,
           width,
         ),
@@ -1385,6 +1441,55 @@ export class ConversationViewer implements Component {
       }
     }
     return this.wrapInBg(bg, inner, width);
+  }
+
+  /**
+   * Rows for the result's images, drawn in place (Kitty) below the call's
+   * block, outside its background and after a blank row, as pi does. Images
+   * that are not drawn are listed by the call's result text instead (not in compact
+   * mode, which shows no result text). `base` is the index in the output where
+   * these rows will be appended, so `images` gets each drawn image's rows in
+   * that output's coordinates. `inset` is the nesting indent the rows sit under.
+   */
+  private imageRows(
+    id: string | undefined,
+    result: ToolResultStatus | undefined,
+    width: number,
+    base: number,
+    images: ImageSpan[] = [],
+    inset = 0,
+  ): string[] {
+    if (!this.toolImages.inline()) return [];
+    const th = this.theme;
+    const row = (text: string) => `${" ".repeat(inset)} ${text}`;
+    const rows: string[] = [];
+    imageBlocksOf(result?.content).forEach((block, n) => {
+      if (!block.data || !block.mimeType) return;
+      const lines = this.toolImages.render(
+        `${id ?? "call"}:${n}`,
+        { data: block.data, mimeType: block.mimeType },
+        width - 2,
+        this.imageMaxRows(),
+      );
+      rows.push("");
+      if (lines.some(isKittyImageLine)) {
+        images.push({
+          start: base + rows.length,
+          rows: lines.length,
+          line: lines[0],
+          makeRow: row,
+          blank: "",
+          placeholder: row(th.fg("toolOutput", this.toolImages.indicator(block))),
+        });
+      }
+      for (const line of lines) rows.push(row(line));
+    });
+    return rows;
+  }
+
+  /** Tallest image that can ever be fully on screen (a clipped image is not drawn), with a little slack to scroll. */
+  private imageMaxRows(): number {
+    return Math.max(1, overlayViewportRows(this.tui.terminal.rows, CHROME_LINES_BASE + this.headerLines().length) - 2);
   }
 
   /** A call with nested details keeps its block whole, like an ungrouped tool. */
@@ -1450,6 +1555,7 @@ export class ConversationViewer implements Component {
         kind: "rows",
         rows: cached.rows,
         blocks: cached.blocks,
+        images: cached.images,
         ...(hasTextReply(msg) ? { reply: true as const } : {}),
       });
       if (cached.rows.length > 0) openRun = undefined;
@@ -1460,7 +1566,8 @@ export class ConversationViewer implements Component {
         this.toolPartialCalls,
       ).entries()) {
         const keepWhole = this.keepsWhole(call);
-        if (this.toolsExpanded || keepWhole) {
+        // A call whose image is drawn stands alone, so the image follows that call, as in pi.
+        if (this.toolsExpanded || keepWhole || this.drawsImage(call)) {
           entries.push(
             keepWhole
               ? { kind: "normal-call", call, cachedBlock: cached.calls[position], indent }
@@ -1542,6 +1649,12 @@ export class ConversationViewer implements Component {
     return out;
   }
 
+  /** Whether the call's result has an image that `imageRows` draws in place. */
+  private drawsImage(call: ResolvedToolCall): boolean {
+    if (!call.id || !this.toolImages.inline()) return false;
+    return imageBlocksOf(call.result?.content).some((block) => block.data && block.mimeType);
+  }
+
   /**
    * Compact content rows and their click targets. Grouping comes straight from the transcript, never
    * from cached rows; a call the layout keeps whole paints the block cached with its own message.
@@ -1556,34 +1669,42 @@ export class ConversationViewer implements Component {
     toolResults: Map<string, ToolResultStatus>,
     lines: string[],
     toolBlocks: ToolBlock[],
+    images: ImageSpan[],
   ): void {
     for (const entry of this.compactEntries(visible, width, toolResults)) {
-      this.appendCompactEntry(entry, width, lines, toolBlocks);
+      this.appendCompactEntry(entry, width, lines, toolBlocks, images);
     }
   }
 
-  private appendCompactEntry(entry: CompactEntry, width: number, lines: string[], toolBlocks: ToolBlock[]): void {
+  private appendCompactEntry(
+    entry: CompactEntry,
+    width: number,
+    lines: string[],
+    toolBlocks: ToolBlock[],
+    images: ImageSpan[],
+  ): void {
     if (entry.kind === "rows") {
       const base = lines.length;
       lines.push(...entry.rows);
       for (const block of entry.blocks) {
         toolBlocks.push({ ...block, start: base + block.start, end: base + block.end });
       }
+      for (const span of entry.images) images.push({ ...span, start: base + span.start });
       return;
     }
     if (entry.kind === "normal-call") {
       // A missing block means the message grew in place since it was cached, so render this one.
-      this.appendCallBlock(entry.call, width, lines, toolBlocks, entry.cachedBlock, entry.indent);
+      this.appendCallBlock(entry.call, width, lines, toolBlocks, entry.cachedBlock, entry.indent, images);
       return;
     }
     if (entry.kind === "compact-call") {
-      this.appendCompactCall(entry.call, width, lines, entry.indent);
+      this.appendCompactCall(entry.call, width, lines, entry.indent, images);
       lines.push("");
       return;
     }
     // A run of one is that call's own row, never a summary of one tool.
     if (entry.kind === "run" && entry.calls.length === 1) {
-      this.appendCompactCall(entry.calls[0]!, width, lines, entry.indent);
+      this.appendCompactCall(entry.calls[0]!, width, lines, entry.indent, images);
       lines.push("");
       return;
     }
@@ -1599,11 +1720,11 @@ export class ConversationViewer implements Component {
     lines.push("");
     // A summary the reader opened stays above what it holds, so it remains the target that folds it back.
     if (entry.kind === "turn" && this.expandedTurns.has(entry.id)) {
-      for (const inner of entry.entries) this.appendCompactEntry(inner, width, lines, toolBlocks);
+      for (const inner of entry.entries) this.appendCompactEntry(inner, width, lines, toolBlocks, images);
     }
     if (entry.kind === "run" && this.expandedRuns.has(entry.id)) {
       for (const call of calls) {
-        this.appendCompactCall(call, width, lines, entry.indent);
+        this.appendCompactCall(call, width, lines, entry.indent, images);
         lines.push("");
       }
     }
@@ -1619,14 +1740,21 @@ export class ConversationViewer implements Component {
     return this.theme.bold(` ${calls.length} tools (${names}) `);
   }
 
-  /** One eligible call as one status-colored row: no fill bars, no result, no padding of its own. */
-  private appendCompactCall(call: ResolvedToolCall, width: number, lines: string[], indent = 0): void {
+  /** One eligible call as one status-colored row, then its drawn images: no fill bars, no result text, no padding of its own. */
+  private appendCompactCall(
+    call: ResolvedToolCall,
+    width: number,
+    lines: string[],
+    indent = 0,
+    images?: ImageSpan[],
+  ): void {
     const result = call.result;
     const timing = this.toolTimingText(call.id, result);
     const inset = Math.min(indent, Math.max(0, width - 8));
     lines.push(
       ...this.insetRows(this.callRows(this.callTitleText(call, timing), callBg(result), width - inset), inset),
     );
+    lines.push(...this.imageRows(call.id, result, width - inset, lines.length, images, inset));
   }
 
   /**
@@ -1649,6 +1777,14 @@ export class ConversationViewer implements Component {
       const padNeeded = Math.max(0, width - 2 - visibleWidth(line));
       return th.bg(bg, ` ${th.fg("toolOutput", line)}${" ".repeat(padNeeded)} `);
     });
+  }
+
+  /** Text indicators for images not drawn inline: all of them, or only the ones without data. */
+  private imageIndicators(content: unknown): string[] {
+    const inline = this.toolImages.inline();
+    return imageBlocksOf(content)
+      .filter((block) => !inline || !block.data || !block.mimeType)
+      .map((block) => this.toolImages.indicator(block));
   }
 
   /** "... (N more lines, ctrl+o to expand)" colored like pi's keyHint. */
@@ -1714,6 +1850,7 @@ export class ConversationViewer implements Component {
       this.cachedHistoryLines = undefined;
       this.toolBlocks = []; // no calls on screen, so nothing to hit
       this.nodeBlocks = [];
+      this.imageSpans = [];
       this.nodeStates.clear();
       this.hiddenCounts.clear();
       this.openVisitChain.clear();
@@ -1722,7 +1859,12 @@ export class ConversationViewer implements Component {
     }
 
     // Invalidate cache on array replacement or width change (both require full rebuild)
-    if (messages !== this.cacheMeta.messagesRef || width !== this.cacheMeta.width) {
+    // Terminal height matters too: it caps how tall an image may be drawn.
+    if (
+      messages !== this.cacheMeta.messagesRef ||
+      width !== this.cacheMeta.width ||
+      this.tui.terminal.rows !== this.cacheMeta.termRows
+    ) {
       this.messageCache.clear();
       this.updateCacheMeta(messages, width);
     } else if (messages.length !== this.cacheMeta.count) {
@@ -1761,9 +1903,10 @@ export class ConversationViewer implements Component {
 
     const lines: string[] = [];
     const toolBlocks: ToolBlock[] = [];
+    const imageSpans: ImageSpan[] = [];
 
     if (this.compactToolCalls) {
-      this.appendCompactRows(visible, width, toolResults, lines, toolBlocks);
+      this.appendCompactRows(visible, width, toolResults, lines, toolBlocks, imageSpans);
     } else {
       for (const { entry, index, indent } of visible) {
         const base = lines.length;
@@ -1772,10 +1915,12 @@ export class ConversationViewer implements Component {
         for (const b of cached.blocks) {
           toolBlocks.push({ ...b, start: base + b.start, end: base + b.end });
         }
+        for (const span of cached.images) imageSpans.push({ ...span, start: base + span.start });
       }
     }
     this.toolBlocks = toolBlocks;
     this.nodeBlocks = toolBlocks.filter((block) => block.node);
+    this.imageSpans = imageSpans;
 
     this.cachedHistoryLines = lines;
 

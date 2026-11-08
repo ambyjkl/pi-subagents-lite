@@ -8,7 +8,7 @@
  * shortcut as an agent; it never gets a session, so no session-keyed capability switches on for it.
  */
 
-import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { getManager, getStore, getWidget } from "../shell.ts";
 import { isActiveRecord, SHORT_ID_LENGTH, type AgentRecord } from "../types.ts";
 import { detailRows, type WorkflowDetailRow, type WorkflowNodeStatus } from "../workflows/stream-view.ts";
@@ -20,12 +20,19 @@ import {
   type TranscriptSource,
 } from "./conversation-viewer.ts";
 import { agentViewerControls } from "./steer-input.ts";
-import { viewerExpandFlag, viewerPresentation, viewerToolDisplay } from "./tool-display.ts";
+import { toolImageSettings, viewerExpandFlag, viewerPresentation, viewerToolDisplay } from "./tool-display.ts";
 import { DETAILS_OVERLAY_COLUMNS } from "./overlay.ts";
 import type { Theme } from "./types.ts";
 
+/** Where pi's image settings are read from: the session's cwd and its project trust. */
+type ImageScope = Pick<ExtensionContext, "cwd" | "isProjectTrusted">;
+
 /** Show this record's details over the surface that opened them, and answer when the reader closes them. */
-export async function openRecordDetails(ui: ExtensionUIContext, record: AgentRecord): Promise<void> {
+export async function openRecordDetails(
+  ui: ExtensionUIContext,
+  record: AgentRecord,
+  scope?: ImageScope,
+): Promise<void> {
   // Own the flag here, where the viewer opens: the input listener can't see pi's overlay, and every
   // caller (widget Enter, `/agents`) must be covered, not just the one that remembers to set it.
   const widget = getWidget();
@@ -48,7 +55,7 @@ export async function openRecordDetails(ui: ExtensionUIContext, record: AgentRec
     if (!session) {
       throw new Error(`agent ${record.id.slice(0, SHORT_ID_LENGTH)} has nothing to show`);
     }
-    return await showTranscript(ui, record, () => session, sessionWiring(ui, record));
+    return await showTranscript(ui, record, () => session, sessionWiring(ui, record, scope));
   } finally {
     widget?.setViewerOpen(false);
   }
@@ -77,11 +84,11 @@ function showTranscript(
 }
 
 /** The record's own agent is this session's to steer and to stop; the workflow wiring does the run's stop. */
-function sessionWiring(ui: ExtensionUIContext, record: AgentRecord): ConversationViewerOptions {
+function sessionWiring(ui: ExtensionUIContext, record: AgentRecord, scope?: ImageScope): ConversationViewerOptions {
   const manager = getManager();
   return {
     ...agentViewerControls({ ui }, manager, record),
-    toolDisplay: viewerToolDisplay({ ui }, manager, record.id),
+    toolDisplay: { ...viewerToolDisplay({ ui }, manager, record.id), ...(scope ? toolImageSettings(scope) : {}) },
   };
 }
 

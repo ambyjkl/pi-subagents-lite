@@ -14,8 +14,11 @@ import { defaultTheme } from "../mock-utils.js";
 const mockSubscribe = vi.fn<(listener: (event?: unknown) => void) => () => void>(() => () => {});
 const mockRequestRender = vi.fn();
 
-vi.mock("@earendil-works/pi-tui", () => {
+vi.mock("@earendil-works/pi-tui", async (importActual) => {
+  // Image support is pi-tui's own and pure; only text layout and input are faked.
+  const { getCapabilities } = await importActual<typeof import("@earendil-works/pi-tui")>();
   return {
+    getCapabilities,
     matchesKey: vi.fn((data: string, key: string) => {
       const map: Record<string, string[]> = {
         up: ["\x1b[A", "k"],

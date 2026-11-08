@@ -131,7 +131,7 @@ export async function loadConfigAndRegisterAgents(ctx: ExtensionContext): Promis
 /** Open the record's details; the viewer itself owns the widget's viewer-open flag. */
 async function openViewer(ctx: ExtensionContext, record: AgentRecord | null): Promise<void> {
   if (!record) return;
-  await openRecordDetails(ctx.ui, record);
+  await openRecordDetails(ctx.ui, record, ctx);
 }
 
 type InputListenerResult = { consume: true } | undefined;

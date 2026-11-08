@@ -212,7 +212,7 @@ export function buildAgentActionsList(
       // pi never awaits a selection callback, so a rejection here would end the process: the session a
       // record had when these items were built can be gone by the choice.
       try {
-        await openRecordDetails(ctx.ui, record);
+        await openRecordDetails(ctx.ui, record, ctx);
       } catch (err) {
         ctx.ui.notify(`Failed to open details: ${String(err)}`, "error");
       }
