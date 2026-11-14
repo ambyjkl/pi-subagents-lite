@@ -6,7 +6,7 @@
  */
 
 import { formatWatchdogSummary } from "../status-note.ts";
-import type { AgentLifecycle } from "../types.ts";
+import { statusLabel, type AgentLifecycle } from "../types.ts";
 import { statusIcon } from "./format.ts";
 import type { Theme } from "./types.ts";
 
@@ -23,6 +23,8 @@ export function finishedIconAndStatus(
     case "running":
     case "queued":
       return { icon, statusText: "" };
+    case "awaiting_input":
+      return { icon, statusText: theme.fg("warning", ` ${statusLabel(lifecycle.status)}`) };
     case "turn_limited":
       return { icon, statusText: theme.fg("warning", " (turn limit)") };
     case "stopped": {

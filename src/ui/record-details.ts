@@ -19,7 +19,7 @@ import {
   type TranscriptNodeState,
   type TranscriptSource,
 } from "./conversation-viewer.ts";
-import { steerAsUser } from "./steer-input.ts";
+import { agentViewerControls } from "./steer-input.ts";
 import { viewerExpandFlag, viewerPresentation, viewerToolDisplay } from "./tool-display.ts";
 import { DETAILS_OVERLAY_COLUMNS } from "./overlay.ts";
 import type { Theme } from "./types.ts";
@@ -80,8 +80,7 @@ function showTranscript(
 function sessionWiring(ui: ExtensionUIContext, record: AgentRecord): ConversationViewerOptions {
   const manager = getManager();
   return {
-    onStop: () => manager?.abort(record.id, "user"),
-    onSteer: (message: string) => steerAsUser({ ui }, manager, record, message),
+    ...agentViewerControls({ ui }, manager, record),
     toolDisplay: viewerToolDisplay({ ui }, manager, record.id),
   };
 }

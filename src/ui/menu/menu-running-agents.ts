@@ -27,7 +27,7 @@ import {
   type Component,
   type SelectItem,
 } from "@earendil-works/pi-tui";
-import { isActiveRecord, SHORT_ID_LENGTH, type AgentRecord } from "../../types.ts";
+import { isActiveRecord, isLiveRecord, SHORT_ID_LENGTH, statusLabel, type AgentRecord } from "../../types.ts";
 import { openRecordDetails } from "../record-details.ts";
 import { getDisplayName, recordDisplayName, agentBulletPrefix, formatMs } from "../format.ts";
 import { plainText } from "../sanitize.ts";
@@ -37,6 +37,11 @@ import { getManager } from "../../shell.ts";
 import type { Theme } from "../types.ts";
 
 /** The frozen text a record ends with, in a scrolling overlay of its own. */
+/** Parked for the user's reply (ADR-0015): alive and resumable, but not running and not finished. */
+function isAwaiting(record: AgentRecord): boolean {
+  return record.lifecycle.status === "awaiting_input";
+}
+
 async function showTextViewer(
   ctx: ExtensionCommandContext,
   record: AgentRecord,
@@ -160,6 +165,7 @@ export function buildAgentActionsList(
   const items: SelectItem[] = [];
   const shortId = record.id.slice(0, SHORT_ID_LENGTH);
   const active = isActiveRecord(record);
+  const awaiting = isAwaiting(record);
   const hasSession = !!record.execution.session;
   const hasResult = !!record.result && record.result.length > 0;
   const hasError = !!record.error && record.error.length > 0;
@@ -180,10 +186,15 @@ export function buildAgentActionsList(
   if (hasError) {
     items.push({ value: "view-error", label: "View error" });
   }
-  if (active) {
-    // US-29: a workflow run has no session to steer — it takes input when it is created and nothing
-    // after. Stopping it is offered because the endpoint does answer a stop.
-    if (!record.workflow) items.push({ value: "steer", label: "Steer" });
+  if (active || awaiting) {
+    // US-29: a workflow run has no session to steer or chat with — it takes input when it is created
+    // and nothing after. Stopping it is offered because the endpoint does answer a stop.
+    if (!record.workflow) {
+      // An agent awaiting input is continued, not steered: the message resumes it.
+      items.push({ value: "steer", label: awaiting ? "Continue" : "Steer" });
+      items.push({ value: "chat", label: `Chat mode: ${record.lifecycle.chatMode ? "ON" : "OFF"}` });
+      if (awaiting && record.lifecycle.chatMode) items.push({ value: "submit", label: "Submit to the main agent" });
+    }
     items.push({ value: "stop", label: "Stop" });
   } else {
     items.push({ value: "clear", label: "Clear" });
@@ -223,6 +234,15 @@ export function buildAgentActionsList(
       };
       input.onEscape = () => setActive(list);
       setActive(input);
+    } else if (item.value === "chat") {
+      const enabled = !record.lifecycle.chatMode;
+      getManager()?.setChatMode(record.id, enabled);
+      ctx.ui.notify(`Chat mode ${enabled ? "ON" : "OFF"} for ${shortId}`, "info");
+      done();
+    } else if (item.value === "submit") {
+      const submitted = getManager()?.submit(record.id);
+      ctx.ui.notify(submitted ? `Submitted ${shortId}` : `Could not submit ${shortId}`, submitted ? "info" : "error");
+      onClose();
     } else if (item.value === "stop") {
       getManager()?.abort(record.id, "user");
       // A remote run's stop is the endpoint's answer, which arrives after the menu closes.
@@ -245,7 +265,7 @@ export async function showRunningAgentsMenu(ctx: ExtensionCommandContext): Promi
     return;
   }
   const running = agents.filter(isActiveRecord);
-  const finished = agents.filter((r) => !isActiveRecord(r));
+  const finished = agents.filter((r) => !isLiveRecord(r));
   const completed = agents.filter((r) => r.lifecycle.status === "completed");
 
   await ctx.ui.custom((_tui, theme, _kb, done) => {
@@ -256,6 +276,7 @@ export async function showRunningAgentsMenu(ctx: ExtensionCommandContext): Promi
       const items: SelectItem[] = agents.map((record) => {
         // Finished runs freeze at completion; the now fallback is defensive only
         // (completedAt is stamped on every terminal path and cleared on continue).
+        // An agent awaiting input stopped working when its turn ended: its clock is frozen too.
         const active = isActiveRecord(record);
         const end = active ? now : (record.lifecycle.completedAt ?? now);
         const duration = formatMs(end - record.lifecycle.startedAt);
@@ -267,15 +288,17 @@ export async function showRunningAgentsMenu(ctx: ExtensionCommandContext): Promi
               ? "\u2713"
               : record.lifecycle.status === "queued"
                 ? "\u23F3"
-                : record.lifecycle.status === "error"
-                  ? "\u2717"
-                  : "\u2022";
+                : record.lifecycle.status === "awaiting_input"
+                  ? "\u25D0"
+                  : record.lifecycle.status === "error"
+                    ? "\u2717"
+                    : "\u2022";
         const headline = record.display.description ? record.display.description : "";
         const suffix = headline ? ` \u2014 ${headline}` : "";
         const bullet = agentBulletPrefix(record.display.type);
         return {
           value: record.id,
-          label: `${statusIcon} ${record.id.slice(0, SHORT_ID_LENGTH)}  ${bullet}${recordDisplayName(record, record.display.type)}  ${record.lifecycle.status}  ${duration}${suffix}${ago}`,
+          label: `${statusIcon} ${record.id.slice(0, SHORT_ID_LENGTH)}  ${bullet}${recordDisplayName(record, record.display.type)}  ${statusLabel(record.lifecycle.status)}  ${duration}${suffix}${ago}`,
         };
       });
       if (running.length > 0) {

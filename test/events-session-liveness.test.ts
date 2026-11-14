@@ -90,6 +90,15 @@ describe("session liveness wiring", () => {
     expect(provider!.isActive()).toBe(false);
   });
 
+  it("keeps the session for an agent awaiting the user's input, which lives only in memory", async () => {
+    await listener(api, "session_start")(undefined, fakeCtx());
+    h.manager.listAgents.mockReturnValue([
+      makeAgentRecord({ id: "11111111-2222-400", lifecycle: { status: "awaiting_input" } }),
+    ]);
+
+    expect(providers.get("session-1")!.isActive()).toBe(true);
+  });
+
   it("scopes the activity check to the current session", async () => {
     await listener(api, "session_start")(undefined, fakeCtx());
     const first = providers.get("session-1")!;

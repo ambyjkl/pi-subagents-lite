@@ -10,7 +10,7 @@ import type { ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-
 
 import type { AgentManager } from "./agent-manager.ts";
 import type { SubagentAgentManager } from "./subagent-context.ts";
-import { isActiveRecord, SHORT_ID_LENGTH, statusLabel, type AgentRecord, type ThinkingLevel } from "../types.ts";
+import { SHORT_ID_LENGTH, statusLabel, type AgentRecord, type ThinkingLevel } from "../types.ts";
 import type { AgentConfig } from "./types.ts";
 import { getAgentConfig, resolveTypeOrDiscover } from "./agent-types.ts";
 import { formatAgentMessage, PARENT_AGENT_SENDER } from "./message-provenance.ts";
