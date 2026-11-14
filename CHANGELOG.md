@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - A subagent's session id is its agent id, so the `PI_SESSION_ID` its `bash` calls carry names the agent: a stray process maps straight to it.
+- When you steer a subagent yourself (conversation viewer or `/agents` menu) after the main agent was told it completed, the main agent now gets a `[Subagent … resumed by the user]` message right away: the earlier completed report is not final, do not act on it, a new completion will follow. It reaches a busy main agent before its next model call and is only recorded, without waking it, when it is idle. The resumed run's own completion notification says it supersedes the earlier report, `AgentStatus` marks the running agent as resumed by the user, and the Subagent Result card shows the same note. A resume by the main agent's own `MessageAgent` needs no notice. A "completed" status only ever meant the turn ended, so this is the signal that it was not the end.
+- `lifecycle.resumedBy` records who restarted a settled agent (`"user"` or `"agent"`).
 - `AgentStatus` and `MessageAgent`'s unknown-agent report list one agent per line, with `description`, `worktree_path`, and a workflow `branch` when set.
 - Processes a subagent's `bash` calls leave running are stopped when its run ends and again when its session is disposed. See [Agent tools](README.md#agent-tools).
 
@@ -32,6 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The agent widget keeps every row on one terminal line, so a failed agent's multi-line error no longer paints over the rows below it.
 - A settled agent's card and details header keep the context percent captured at completion.
 - **Escape** closes details however they were opened, from the widget or `/agents`.
+- A completion nudge still waiting in its 200 ms batch window when you resumed that agent is dropped instead of announcing a "running" agent with an empty result.
+- The output file (`tail -f`) of an agent continued after completion keeps recording: the continuation is appended after the earlier `[DONE]` line instead of going unwritten.
+- Resuming a stopped agent clears its stale "stopped by" reason.
+- A message typed into the viewer that is not delivered (the agent is still settling, its model's concurrency slot is full, or the text is an extension command) now shows a warning instead of vanishing.
+- Typing into a running agent's viewer counts as activity for the idle watchdog, so a stalled agent you just redirected is not stopped as idle a moment later.
 
 ## [1.21.0] - 2026-12-04
 
