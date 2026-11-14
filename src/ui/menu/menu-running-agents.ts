@@ -216,7 +216,7 @@ export function buildAgentActionsList(
       input.onSubmit = async (value) => {
         const trimmed = value.trim();
         if (trimmed) {
-          const sent = await getManager()!.steer(record.id, trimmed);
+          const sent = await getManager()!.steer(record.id, trimmed, { source: "user" });
           ctx.ui.notify(sent ? `Steer sent to ${shortId}…` : `Steer failed for ${shortId}`, sent ? "info" : "error");
         }
         setActive(list);

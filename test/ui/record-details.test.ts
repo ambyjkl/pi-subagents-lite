@@ -26,7 +26,7 @@ import { makeMockManager, renderWidgetLines } from "./widget-helpers.js";
 import { DISPATCH, RECORDED, recorded } from "../workflows/fixtures.js";
 
 const { mockSteer, mockAbort, mockStore } = vi.hoisted(() => ({
-  mockSteer: vi.fn(),
+  mockSteer: vi.fn(() => Promise.resolve(true)),
   mockAbort: vi.fn(),
   // Filled per test: what `viewerPresentation` reads off the store when the details open.
   mockStore: {
@@ -830,7 +830,7 @@ describe("every other record", () => {
 
     press("\r", "keep going\r", "s", "s");
 
-    expect(mockSteer).toHaveBeenCalledWith(record.id, "keep going");
+    expect(mockSteer).toHaveBeenCalledWith(record.id, "keep going", { source: "user" });
     expect(mockAbort).toHaveBeenCalledWith(record.id, "user");
     await opened;
   });

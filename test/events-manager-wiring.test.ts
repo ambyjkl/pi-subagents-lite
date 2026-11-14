@@ -30,6 +30,7 @@ vi.mock("../src/agents/agent-manager.js", () => ({
     setOnRecordTouched(cb: (record: AgentRecord) => void): void {
       wired.touched = cb;
     }
+    setOnResume(): void {}
   },
 }));
 

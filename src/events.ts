@@ -69,6 +69,14 @@ export function ensureManagerAndWidget(): void {
     // A run owner that has no waiter left paints nothing: its record writes are what the row and the
     // widget read, so the same invalidation is the only repaint they get.
     newManager.setOnRecordTouched(repaintRow);
+
+    // A settled agent running again: the parent hears about a user's resume, and the
+    // rows flip from finished to running at once instead of on the next timer tick.
+    newManager.setOnResume((record, by) => {
+      coordinator.onAgentResumed(record, by);
+      invalidateAgentRow(record.id);
+      getWidget()?.update();
+    });
   }
 
   if (!currentWidget) {
