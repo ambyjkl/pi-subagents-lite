@@ -6,6 +6,10 @@
 
 Append new `## <name> (<detail>) - YYYY-MM-DD` entries; triage may regroup them.
 
+## "Completed" is a turn end, so a later resume has to be announced - 2026-11-15
+**What failed:** A user steering a subagent directly was reported as the main agent treating it as finally completed. The first guess, that a mid-run steer splits or settles the run, was wrong: pi queues a steer and drains the queue before `agent_end`, so those tests passed on the old code. The real gap was resuming an already-settled agent: no signal reached the parent, a nudge waiting in its 200 ms batch read the live record at emit time (so it announced a "running" agent with an empty body), and the output file had been closed at `[DONE]`.
+**Next time:** Reproduce the reported behaviour against the old code before writing the fix, and say plainly which new tests only pin behaviour that was already right. When status means "the turn ended", any transition back to running is information for whoever consumed the earlier status: announce it. For a pending delayed notification, cancel it on the state change that makes it stale rather than guarding at emit time, then check the existing tests that leave records in odd states. Tag the source at every entry point that reaches the same method (viewer, menu, tool), and check each one passes it.
+
 ## Evidence and tests
 
 - Reproduce the reported input verbatim before scoping a fix, and read the implementation behind a dependency member before trusting its declared type.

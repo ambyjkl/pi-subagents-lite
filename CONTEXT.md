@@ -117,8 +117,15 @@ A call that returns while its run keeps going: the note stands in for an outcome
 _Avoid_: Detached call, returned call
 
 **Nudge**:
-A completion notification delivered to the parent when no tool call is left waiting to receive it, whether or not the work started in the background.
+A completion notification delivered to the parent when no tool call is left waiting to receive it, whether or not the work started in the background. A nudge still pending when its agent is resumed is dropped; the resumed run sends its own, marked as superseding the earlier report when the user resumed it. A **Resume notice** is the other parent-ward message.
 _Avoid_: Callback, notification
+
+**Resumed by user**:
+A **Settled** agent the user prompted again by typing into it directly (conversation viewer or `/agents` menu) rather than through **MessageAgent**. "Completed" only ever means the turn ended, so the main agent may already hold, and act on, a report that is no longer final. The agent keeps its id and returns to running (`lifecycle.resumedBy = "user"`). If the main agent had been told it completed, it receives a **Resume notice** at once (steer-delivered when busy, recorded without a turn when idle). AgentStatus flags the running agent, and its next **Nudge** supersedes the earlier report. Steering an agent that is still running is not a resume: pi queues the message and the single run settles once (ADR-0014).
+_Avoid_: Reopened, revived, interrupted
+
+**Resume notice**:
+The parent-ward message sent when a completed agent is **Resumed by user**: customType `subagent-result`, `details.resumedByUser`, status running. Not sent for a resume by **MessageAgent** (the main agent knows) or for an agent whose completion the main agent was never told about.
 
 **Parent interrupt binding**:
 The link that makes a foreground Subagent stop or cancel when its parent run is interrupted, detached once it settles; background Subagents are never bound.
@@ -129,7 +136,7 @@ An agent no longer in progress: completed, turn_limited, aborted, stopped or err
 _Avoid_: Done agent, finished agent, terminal agent
 
 **MessageAgent**:
-The tool that sends input to a Subagent already spawned: a running agent receives it at its next turn boundary, a **Settled** one with a live session restarts. It runs parent-ward, the opposite of a **Nudge**.
+The tool that sends input to a Subagent already spawned: a running agent receives it at its next turn boundary, a **Settled** one with a live session restarts. It runs parent-ward, the opposite of a **Nudge**. A resume by the user typing into the agent is **Resumed by user**, not this tool.
 _Avoid_: SteerAgent, agent messaging tool, follow-up
 
 **Watchdog**:
