@@ -10,7 +10,7 @@ import type { ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-
 
 import type { AgentManager } from "./agent-manager.ts";
 import type { SubagentAgentManager } from "./subagent-context.ts";
-import { isActiveRecord, SHORT_ID_LENGTH, type AgentRecord, type ThinkingLevel } from "../types.ts";
+import { isActiveRecord, SHORT_ID_LENGTH, statusLabel, type AgentRecord, type ThinkingLevel } from "../types.ts";
 import type { AgentConfig } from "./types.ts";
 import { getAgentConfig, resolveTypeOrDiscover } from "./agent-types.ts";
 import { formatAgentMessage, PARENT_AGENT_SENDER } from "./message-provenance.ts";
@@ -200,6 +200,17 @@ export async function executeAgentTool(
     throw new Error(`Agent failed: ${record.error || "unknown error"}`);
   }
 
+  // The user has this agent in chat mode and its turn ended without finishing (ADR-0015). The
+  // inline result is not a report: lead with that, because the status note trails the output.
+  if (record.lifecycle.status === "awaiting_input") {
+    details.agentId = agentId;
+    details.status = record.lifecycle.status;
+    return successResult(
+      `[Agent awaiting input — NOT finished] Agent ID: ${agentId}\n\n${formatResultContent(record)}`,
+      details,
+    );
+  }
+
   return successResult(formatResultContent(record), details);
 }
 
@@ -210,12 +221,18 @@ function shortId(record: AgentRecord): string {
   return record.id.slice(0, SHORT_ID_LENGTH);
 }
 
+/** Running, queued, or parked for the user's input: the agents StopAgent can act on. */
+function isStoppable(record: AgentRecord): boolean {
+  const { status } = record.lifecycle;
+  return status === "running" || status === "queued" || status === "awaiting_input";
+}
+
 /**
- * Build a compact list of running (or queued) agents.
+ * Build a compact list of running (or queued, or awaiting input) agents.
  * Format: "short_id (type), short_id (type)" — one line, easy for LLM to parse.
  */
 function formatRunningAgents(): string {
-  const agents = getManager()!.listAgents().filter(isActiveRecord);
+  const agents = getManager()!.listAgents().filter(isStoppable);
 
   if (agents.length === 0) return "none";
 
@@ -261,7 +278,7 @@ export async function executeStopAgentTool(
   const manager = getManager()!;
   const record = resolveAgent(params.agent_id, () => `Running agents: ${formatRunningAgents()}`);
 
-  if (!isActiveRecord(record)) {
+  if (!isStoppable(record)) {
     const name = record.workflow ? `Workflow run ${shortId(record)}` : `Agent ${shortId(record)}`;
     return successResult(`${name} is already ${record.lifecycle.status}. Running agents: ${formatRunningAgents()}`);
   }
@@ -324,7 +341,7 @@ export async function executeMessageAgentTool(
 
   if (!wasRunning && !record.execution.session) {
     return successResult(
-      `Agent ${shortId(record)} is ${record.lifecycle.status} with no live session. Message not sent.`,
+      `Agent ${shortId(record)} is ${statusLabel(record.lifecycle.status)} with no live session. Message not sent.`,
     );
   }
 
