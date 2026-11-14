@@ -117,7 +117,7 @@ A call that returns while its run keeps going: the note stands in for an outcome
 _Avoid_: Detached call, returned call
 
 **Nudge**:
-A completion notification delivered to the parent when no tool call is left waiting to receive it, whether or not the work started in the background. A nudge still pending when its agent is resumed is dropped; the resumed run sends its own, marked as superseding the earlier report when the user resumed it. A **Resume notice** is the other parent-ward message.
+A completion notification delivered to the parent when no tool call is left waiting to receive it, whether or not the work started in the background. A nudge still pending when its agent is resumed is dropped; the resumed run sends its own, marked as superseding the earlier report when the user resumed it. A **Resume notice** is the other parent-ward message. An agent that ends its turn as **Awaiting input** sends no completed nudge.
 _Avoid_: Callback, notification
 
 **Awaiting input**:
