@@ -54,6 +54,7 @@ interface AgentManagerMockHooks {
   onStart?: (onStart: (record: AgentRecord) => void) => void;
   onSetOnComplete?: (cb: (record: AgentRecord) => void) => void;
   onSetOnRecordTouched?: (cb: (record: AgentRecord) => void) => void;
+  onSetOnResume?: (cb: (record: { id: string }, by: "user" | "agent") => void) => void;
 }
 
 function agentManagerMock(hooks: AgentManagerMockHooks = {}) {
@@ -67,6 +68,9 @@ function agentManagerMock(hooks: AgentManagerMockHooks = {}) {
       }
       setOnRecordTouched(cb: (record: AgentRecord) => void): void {
         hooks.onSetOnRecordTouched?.(cb);
+      }
+      setOnResume(cb: (record: { id: string }, by: "user" | "agent") => void): void {
+        hooks.onSetOnResume?.(cb);
       }
       listAgents(): AgentRecord[] {
         return [];
@@ -88,6 +92,8 @@ function agentManagerMock(hooks: AgentManagerMockHooks = {}) {
 function agentWidgetMock() {
   return {
     AgentWidget: class AgentWidget {
+      update(): void {}
+      ensureTimer(): void {}
       dispose(): void {}
     },
   };
@@ -95,6 +101,7 @@ function agentWidgetMock() {
 
 interface SpawnCoordinatorMockHooks {
   onAgentComplete?: (record: AgentRecord) => void;
+  onAgentResumed?: (record: { id: string }, by: "user" | "agent") => void;
 }
 
 function spawnCoordinatorMock(hooks: SpawnCoordinatorMockHooks = {}) {
@@ -103,6 +110,9 @@ function spawnCoordinatorMock(hooks: SpawnCoordinatorMockHooks = {}) {
       constructor(..._args: unknown[]) {}
       onAgentComplete(record: AgentRecord): void {
         hooks.onAgentComplete?.(record);
+      }
+      onAgentResumed(record: { id: string }, by: "user" | "agent"): void {
+        hooks.onAgentResumed?.(record, by);
       }
     },
   };

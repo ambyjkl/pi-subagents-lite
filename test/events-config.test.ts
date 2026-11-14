@@ -12,6 +12,8 @@ import { installEventsMocks } from "./events-mocks.js";
 
 const mockSetAgentScanDirs = vi.fn();
 const mockSetProjectDir = vi.fn();
+const mockOnAgentResumed = vi.fn();
+let onResume: ((record: { id: string }, by: "user" | "agent") => void) | undefined;
 
 // Windows-style fixtures: the home-dir fix targets Windows, where HOME may
 // be unset and paths contain backslashes and spaces.
@@ -34,6 +36,12 @@ const shellState = {
 installEventsMocks({
   agentDir: MOCK_AGENT_DIR,
   agentTypes: { setAgentScanDirs: mockSetAgentScanDirs },
+  agentManager: {
+    onSetOnResume: (resume) => {
+      onResume = resume;
+    },
+  },
+  spawnCoordinator: { onAgentResumed: mockOnAgentResumed },
   shell: shellState,
 });
 
@@ -83,5 +91,15 @@ describe("events.ts session config loading", () => {
     await loadConfigAndRegisterAgents(ctx);
 
     expect(mockSetProjectDir).toHaveBeenCalledWith(undefined);
+  });
+
+  it("reports a settled agent resumed by the user to the spawn coordinator", async () => {
+    const ctx = asExtensionContext({ cwd: MOCK_CWD, isProjectTrusted: () => true });
+    await loadConfigAndRegisterAgents(ctx);
+
+    const record = { id: "abcdef12" };
+    onResume?.(record, "user");
+
+    expect(mockOnAgentResumed).toHaveBeenCalledWith(record, "user");
   });
 });

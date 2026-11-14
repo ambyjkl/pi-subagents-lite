@@ -19,6 +19,7 @@ import {
   type TranscriptNodeState,
   type TranscriptSource,
 } from "./conversation-viewer.ts";
+import { steerAsUser } from "./steer-input.ts";
 import { viewerExpandFlag, viewerPresentation, viewerToolDisplay } from "./tool-display.ts";
 import { DETAILS_OVERLAY_COLUMNS } from "./overlay.ts";
 import type { Theme } from "./types.ts";
@@ -80,7 +81,7 @@ function sessionWiring(ui: ExtensionUIContext, record: AgentRecord): Conversatio
   const manager = getManager();
   return {
     onStop: () => manager?.abort(record.id, "user"),
-    onSteer: (message: string) => manager?.steer(record.id, message),
+    onSteer: (message: string) => steerAsUser({ ui }, manager, record, message),
     toolDisplay: viewerToolDisplay({ ui }, manager, record.id),
   };
 }
