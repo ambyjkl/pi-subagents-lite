@@ -121,15 +121,15 @@ A completion notification delivered to the parent when no tool call is left wait
 _Avoid_: Callback, notification
 
 **Awaiting input**:
-The non-final status (`awaiting_input`) of an agent whose turn ended after the user steered it directly while it was running (ADR-0015). Unlike **Settled**, the session stays alive and the agent is resumable: a user reply or a **MessageAgent** message returns it to running with no **Steered flag**, and its next turn end completes normally with one **Nudge**. It sends no completed **Nudge** (a background agent gets one quiet, non-triggering record that says it is not done), holds no concurrency slot, is exempt from the **Watchdog**, is kept by compaction, is stoppable, and cannot be cleared while awaiting. AgentStatus always lists it.
+The non-final status (`awaiting_input`) of an agent whose turn ended while it was in **Chat mode** (ADR-0015). Unlike **Settled**, the session stays alive and the agent is resumable: a user continue or a **MessageAgent** message returns it to running (chat mode unchanged, so it may park again), and the user can **Submit** it, which completes it with one **Nudge**. It sends no completed **Nudge** (a background agent gets one quiet, non-triggering record that says it is not done), holds no concurrency slot, is exempt from the **Watchdog**, is kept by compaction, is stoppable, and cannot be cleared while awaiting. AgentStatus always lists it.
 _Avoid_: Paused, blocked, waiting, idle
 
-**Steered flag**:
-`lifecycle.steeredByUser`: set only when the user (not **MessageAgent**) steers an agent while it is running; read once, at the next turn end, where it turns the outcome into **Awaiting input** instead of completed; cleared there. A resume of a **Settled** or awaiting agent never sets it.
-_Avoid_: Interacted flag, dirty flag
+**Chat mode**:
+`lifecycle.chatMode`: a per-agent switch the user flips (`c` in the conversation viewer, "Chat mode" in the `/agents` agent actions). Inert until the next plain turn end, where on makes the outcome **Awaiting input** and off makes it completed. Aborted, error and turn-limit outcomes keep their status. It persists across runs until the user turns it off or submits; no steer, stop or continue changes it. **Submit** (`s` while awaiting in chat mode) completes the agent, clears chat mode and sends one **Nudge**. A user steer of a running agent is stored with a one-line prefix saying it is from the user and what to do (reply, or address it and finish), which the viewer hides; continuing a parked or settled agent and **MessageAgent** text get none.
+_Avoid_: Steered flag, interactive mode, pause
 
 **Resumed by user**:
-A **Settled** agent the user prompted again by typing into it directly (conversation viewer or `/agents` menu) rather than through **MessageAgent**. "Completed" only ever means the turn ended, so the main agent may already hold, and act on, a report that is no longer final. The agent keeps its id and returns to running (`lifecycle.resumedBy = "user"`). If the main agent had been told it completed, it receives a **Resume notice** at once (steer-delivered when busy, recorded without a turn when idle). AgentStatus flags the running agent, and its next **Nudge** supersedes the earlier report. Steering an agent that is still running is not a resume: pi queues the message and the single run settles once, as **Awaiting input** rather than completed (ADR-0014, ADR-0015). Answering an **Awaiting input** agent sends no Resume notice, because no report went stale.
+A **Settled** agent the user prompted again by typing into it directly (conversation viewer or `/agents` menu) rather than through **MessageAgent**. "Completed" only ever means the turn ended, so the main agent may already hold, and act on, a report that is no longer final. The agent keeps its id and returns to running (`lifecycle.resumedBy = "user"`). If the main agent had been told it completed, it receives a **Resume notice** at once (steer-delivered when busy, recorded without a turn when idle). AgentStatus flags the running agent, and its next **Nudge** supersedes the earlier report. Steering an agent that is still running is not a resume: pi queues the message and the single run settles once, as **Awaiting input** if the agent is in **Chat mode** and completed otherwise (ADR-0014, ADR-0015). Answering an **Awaiting input** agent sends no Resume notice, because no report went stale.
 _Avoid_: Reopened, revived, interrupted
 
 **Resume notice**:
@@ -140,7 +140,7 @@ The link that makes a foreground Subagent stop or cancel when its parent run is 
 _Avoid_: Parent abort signal, interrupt listener, parent signal binding
 
 **Settled**:
-An agent no longer in progress: completed, turn_limited, aborted, stopped or error.
+An agent no longer in progress: completed, turn_limited, aborted, stopped or error. **Awaiting input** is not settled.
 _Avoid_: Done agent, finished agent, terminal agent
 
 **MessageAgent**:

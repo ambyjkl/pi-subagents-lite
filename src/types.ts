@@ -160,6 +160,11 @@ export function isActiveRecord(record: AgentRecord): boolean {
   return record.lifecycle.status === "running" || record.lifecycle.status === "queued";
 }
 
+/** Not finished: running, queued, or parked as awaiting input. An agent awaiting input is alive and resumable. */
+export function isLiveRecord(record: AgentRecord): boolean {
+  return isActiveRecord(record) || record.lifecycle.status === "awaiting_input";
+}
+
 /**
  * The states a Workflow run settles in (US-18): GET's `completed`, GET's failure (`failed` and
  * `interrupted` both map here with their reason), and an acknowledged remote stop. A run whose

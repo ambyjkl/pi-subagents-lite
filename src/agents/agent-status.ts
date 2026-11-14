@@ -3,7 +3,7 @@
  *
  * A lightweight informational tool that lists agents from the manager and
  * returns a clear message about not polling for status. Output is
- * limit-bounded: every in-progress agent (running, queued) always appears,
+ * limit-bounded: every in-progress agent (running, queued, awaiting input) always appears,
  * then settled agents (all other statuses) most-recently-settled first,
  * capped at the configured agentStatusLimit. Hidden settled agents are
  * summarized in one line.
@@ -11,18 +11,28 @@
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SubagentAgentManager } from "./subagent-context.ts";
-import { isActiveRecord, type AgentRecord } from "../types.ts";
+import { isLiveRecord, type AgentRecord } from "../types.ts";
 import { notedRow } from "../ui/format.ts";
 import { getManager, getStore } from "../shell.ts";
+
+/** Why an agent in this state is not safe to treat as done (ADR-0015). */
+const AWAITING_INPUT_HINT =
+  "in chat mode with the user, its turn ended, may hold a question or interim output; NOT finished: do not treat it as done, merge its branch or remove its worktree";
 
 /** What the listing adds after a subagent's status: its one-line description and its worktree. A
  * Workflow run's description is its endpoint address, and its row is the status then the note. */
 function rowExtras(record: AgentRecord): string {
   const description = record.workflow ? "" : record.display.description?.replace(/\s+/g, " ").trim();
   const parts: string[] = [];
-  // The agent finished once and the user restarted it: any earlier "completed" report is not final.
-  if (record.lifecycle.status === "running" && record.lifecycle.resumedBy === "user") {
-    parts.push("resumed by the user (earlier completed report is stale)");
+  if (record.lifecycle.status === "awaiting_input") {
+    parts.push(AWAITING_INPUT_HINT);
+  } else if (record.lifecycle.status === "running" && record.lifecycle.resumedBy === "user") {
+    // An awaiting agent the user answered never reported "completed"; one that finished and was restarted did.
+    parts.push(
+      record.lifecycle.resumedFromAwaiting
+        ? "answered by the user after it stopped for input"
+        : "resumed by the user (earlier completed report is stale)",
+    );
   }
   if (description) parts.push(`description: ${description}`);
   if (record.display.worktreePath) parts.push(`worktree_path: ${record.display.worktreePath}`);
@@ -48,7 +58,7 @@ export function formatAgentStatusList(agents: AgentRecord[], limit: number): str
   const active: AgentRecord[] = [];
   const settled: AgentRecord[] = [];
   for (const record of agents) {
-    if (isActiveRecord(record)) active.push(record);
+    if (isLiveRecord(record)) active.push(record);
     else settled.push(record);
   }
 

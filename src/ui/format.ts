@@ -16,7 +16,7 @@ import { agentColorAnsi } from "../agent-color.ts";
 import { getStore } from "../shell.ts";
 import type { SubagentType } from "../agents/types.ts";
 import type { AgentRecord, AgentStatus, WorkflowRunInfo } from "../types.ts";
-import { isActiveRecord, SHORT_ID_LENGTH } from "../types.ts";
+import { isActiveRecord, SHORT_ID_LENGTH, statusLabel } from "../types.ts";
 import type { Theme } from "./types.ts";
 import { plainText } from "./sanitize.ts";
 import { firstPromptLine } from "../utils.ts";
@@ -266,7 +266,7 @@ export function recordDescription(record: AgentRecord): string {
  * may stand where the status is, because a live run's state is the record's, not a surface's guess. */
 function recordRow(record: AgentRecord): string {
   const shortId = record.id.slice(0, SHORT_ID_LENGTH);
-  return `${shortId} (${recordDisplayName(record, record.display.type)}) ${record.lifecycle.status}`;
+  return `${shortId} (${recordDisplayName(record, record.display.type)}) ${statusLabel(record.lifecycle.status)}`;
 }
 
 /** The record's row with its live note riding it, in the one shape every surface joins them in. A
