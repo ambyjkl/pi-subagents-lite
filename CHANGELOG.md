@@ -11,9 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A subagent's session id is its agent id, so the `PI_SESSION_ID` its `bash` calls carry names the agent: a stray process maps straight to it.
 - `AgentStatus` and `MessageAgent`'s unknown-agent report list one agent per line, each with its `description` and `worktree_path`.
-- Processes a subagent leaves running are stopped when its run ends and again when its session is disposed. `server &`, `nohup x &` and `setsid x` outlive a `bash` call, so they are found by the `PI_SESSION_ID` in their environment (`/proc` on Linux, `ps axeww` on macOS and BSD), sent SIGTERM, and SIGKILLed after 1.5 s. Nothing is stopped on Windows, and processes that clear their environment or belong to another user are not found.
 - When you steer a subagent yourself (conversation viewer or `/agents` menu) after the main agent was told it completed, the main agent now gets a `[Subagent … resumed by the user]` message right away: the earlier completed report is not final, do not act on it, a new completion will follow. It reaches a busy main agent before its next model call and is only recorded, without waking it, when it is idle. The resumed run's own completion notification says it supersedes the earlier report, `AgentStatus` marks the running agent as resumed by the user, and the Subagent Result card shows the same note. A resume by the main agent's own `MessageAgent` needs no notice. A "completed" status only ever meant the turn ended, so this is the signal that it was not the end.
 - `lifecycle.resumedBy` records who restarted a settled agent (`"user"` or `"agent"`).
+- Processes a subagent leaves running are stopped when its run ends and again when its session is disposed. `server &`, `nohup x &` and `setsid x` outlive a `bash` call, so they are found by the `PI_SESSION_ID` in their environment (`/proc` on Linux, `ps axeww` on macOS and BSD), sent SIGTERM, and SIGKILLed after 1.5 s. Nothing is stopped on Windows, and processes that clear their environment or belong to another user are not found.
 
 ### Changed
 

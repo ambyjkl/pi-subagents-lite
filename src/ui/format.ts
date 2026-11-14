@@ -45,6 +45,7 @@ export type StatusColor = "accent" | "success" | "warning" | "error" | "dim";
 const STATUS_ICON: Record<AgentStatus, { icon: string; color: StatusColor }> = {
   queued: { icon: "◆", color: "accent" },
   running: { icon: "◈", color: "accent" },
+  awaiting_input: { icon: "◐", color: "warning" },
   completed: { icon: "✓", color: "success" },
   turn_limited: { icon: "✓", color: "warning" },
   error: { icon: "✗", color: "error" },
