@@ -90,6 +90,19 @@ afterEach(() => {
 });
 
 describe("showSystemPromptMenu", () => {
+  it("shows Include SUBAGENTS.md ON by default and switches it off", async () => {
+    const ctx = createMockCtx();
+    const { showSystemPromptMenu } = await import("../../../src/ui/menu/menu-system-prompt.js");
+    await showSystemPromptMenu(ctx);
+    const item = settingsListCalls[0].items.find((i) => i.id === "includeSubagentsMd");
+    expect(item).toMatchObject({ label: "Include SUBAGENTS.md", currentValue: "ON" });
+
+    settingsListCalls[0].onChange("includeSubagentsMd", "OFF");
+
+    expect(mockModules.mockConfig.agent.includeSubagentsMd).toBe(false);
+    expect(ctx.ui.notify).toHaveBeenCalledWith("Include SUBAGENTS.md set to OFF", "info");
+  });
+
   it("creates file and shows notification via onChange", async () => {
     mockModules.mockConfig.agent.systemPromptMode = "custom";
     vi.spyOn(fs, "existsSync").mockReturnValue(false);
