@@ -182,6 +182,11 @@ export class SpawnCoordinator {
     }, NUDGE_DELAY_MS);
   }
 
+  /** Whether the agent's report still waits in the batch window, so removing its record would lose it. */
+  hasPendingNudge(agentId: string): boolean {
+    return this.pendingNudges.has(agentId);
+  }
+
   /**
    * Called by AgentManager's onComplete callback (wired at session_start).
    * Owns the completion side-effects: nudge scheduling. The live view stays

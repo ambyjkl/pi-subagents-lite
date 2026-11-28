@@ -225,11 +225,16 @@ export function setupEventListeners(pi: ExtensionAPI): void {
   // Same as /agents → "Clear done", on every successful compaction of this (main) session,
   // manual or automatic. Child sessions never reach here: their extension load returns early
   // in index.ts and registers no listeners, so a subagent's own compaction can't trigger it.
+  // A record whose report is still in the nudge batch window stays: the nudge needs it, and the
+  // next compaction or Clear done removes it.
   pi.on("session_compact", () => {
     const currentManager = getManager();
     if (!currentManager) return;
+    const coordinator = getCoordinator();
     for (const record of currentManager.listAgents()) {
-      if (record.lifecycle.status === "completed") currentManager.clear(record.id);
+      if (record.lifecycle.status === "completed" && !coordinator?.hasPendingNudge(record.id)) {
+        currentManager.clear(record.id);
+      }
     }
   });
 

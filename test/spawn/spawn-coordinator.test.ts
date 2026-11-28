@@ -318,6 +318,23 @@ describe("SpawnCoordinator", () => {
       expect(mockPi.sendMessage).toHaveBeenCalledTimes(1);
     });
 
+    it("reports a nudge as pending from scheduling until it is sent", async () => {
+      const coordinator = new SpawnCoordinator(manager);
+      const result = await coordinator.spawn(mockPiApi, ctx, {
+        type: "builder",
+        prompt: "do something",
+        description: "Test",
+        graceTurns: 6,
+        runInBackground: true,
+      });
+
+      expect(coordinator.hasPendingNudge(result.agentId)).toBe(false);
+      coordinator.scheduleNudge(result.agentId);
+      expect(coordinator.hasPendingNudge(result.agentId)).toBe(true);
+      vi.advanceTimersByTime(200);
+      expect(coordinator.hasPendingNudge(result.agentId)).toBe(false);
+    });
+
     it("batches multiple nudges within the delay window", async () => {
       const coordinator = new SpawnCoordinator(manager);
 

@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Compacting the main session no longer drops the report of a background agent that completed moments earlier: a completed agent whose report is still waiting in the 200 ms nudge batch is kept, and cleared by the next compaction or Clear done.
 - Parallel tool calls starting in the same millisecond no longer overwrite each other in the widget's active-tool list.
 - Two `bash` calls running at once read `running 2 commands…` in the widget's activity line instead of `running command 2 files…`.
 
