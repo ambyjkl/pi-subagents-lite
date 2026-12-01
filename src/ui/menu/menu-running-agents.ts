@@ -27,13 +27,32 @@ import {
   type Component,
   type SelectItem,
 } from "@earendil-works/pi-tui";
-import { isActiveRecord, isLiveRecord, SHORT_ID_LENGTH, statusLabel, type AgentRecord } from "../../types.ts";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import {
+  isActiveRecord,
+  isLiveRecord,
+  SHORT_ID_LENGTH,
+  statusLabel,
+  type AgentRecord,
+  type ScheduledSwitch,
+  type ThinkingLevel,
+} from "../../types.ts";
+import { getSessionContextPercent } from "../../agents/usage.ts";
+import { parseModelKey, VALID_THINKING_LEVELS } from "../../utils.ts";
+import { SearchableSelectDialog } from "../searchable-select.ts";
 import { openRecordDetails } from "../record-details.ts";
 import { getDisplayName, recordDisplayName, agentBulletPrefix, formatMs } from "../format.ts";
 import { plainText } from "../sanitize.ts";
-import { SEPARATOR_ID, buildSelectListTheme, createDelegatingComponent, installSeparatorSkip } from "./helpers.ts";
+import {
+  SEPARATOR_ID,
+  buildModelOptions,
+  buildSelectListTheme,
+  createDelegatingComponent,
+  extractConfiguredModels,
+  installSeparatorSkip,
+} from "./helpers.ts";
 import { overlayViewportRows } from "../overlay.ts";
-import { getManager } from "../../shell.ts";
+import { getManager, getStore } from "../../shell.ts";
 import type { Theme } from "../types.ts";
 
 /** The frozen text a record ends with, in a scrolling overlay of its own. */
@@ -147,12 +166,206 @@ async function showTextViewer(
   );
 }
 
+/** `provider/model-id` of the model a live agent's session is on. */
+function modelLabel(record: AgentRecord): string {
+  const model = record.execution.session?.model;
+  return model ? `${model.provider}/${model.id}` : "unknown";
+}
+
+/** What a change row shows: the value now, and the one waiting for the next compaction. */
+function changeLabel(current: string, scheduled: string | undefined): string {
+  return scheduled ? `${current} → ${scheduled} after compaction` : current;
+}
+
+/** Row value of "Cancel scheduled change"; no model key or thinking level reads like this. */
+const CANCEL_SCHEDULED = "__cancel_scheduled__";
+
+interface PickerSetup {
+  ctx: ExtensionCommandContext;
+  record: AgentRecord;
+  theme: Theme;
+  setActive: (c: Component) => void;
+  /** Return to the agent's actions. */
+  back: () => void;
+  /** Leave the agent's actions, once a change was made. */
+  done: () => void;
+}
+
+/**
+ * Ask when a change takes effect. Another model or level cannot use the provider's cache of the
+ * conversation, so changing now re-sends all of it; right after a compaction there is little to re-send.
+ */
+function buildWhenPicker(
+  { record, theme }: PickerSetup,
+  question: string,
+  onSelect: (when: "now" | "scheduled") => void,
+  onCancel: () => void,
+): Component {
+  const session = record.execution.session;
+  const percent = getSessionContextPercent(session);
+  const scheduledNotes = [
+    ...(percent === null ? [] : [`context is ${Math.round(percent)}% full`]),
+    ...(session?.autoCompactionEnabled === false ? ["auto-compaction is off"] : []),
+  ];
+  const list = new SelectList(
+    [
+      { value: "now", label: "Now", description: "re-sends the whole context uncached" },
+      { value: "scheduled", label: "After the next compaction", description: scheduledNotes.join(", ") || undefined },
+    ],
+    2,
+    buildSelectListTheme(theme),
+  );
+  list.onSelect = (item) => onSelect(item.value === "now" ? "now" : "scheduled");
+  list.onCancel = onCancel;
+  return {
+    render: (width) => [truncateToWidth(question, width), "", ...list.render(width)],
+    handleInput: (data) => list.handleInput(data),
+    invalidate: () => list.invalidate(),
+  };
+}
+
+/** Schedule a change for after the agent's next compaction and tell the user. */
+function scheduleSwitch({ ctx, record, done }: PickerSetup, change: ScheduledSwitch, what: string, to: string): void {
+  const shortId = record.id.slice(0, SHORT_ID_LENGTH);
+  const error = getManager()?.scheduleSwitch(record.id, change);
+  if (error) ctx.ui.notify(`Could not change the ${what} of ${shortId}: ${error}`, "error");
+  else ctx.ui.notify(`${shortId} switches to ${to} after its next compaction`, "info");
+  done();
+}
+
+function cancelScheduledSwitch({ ctx, record, done }: PickerSetup, part: keyof ScheduledSwitch, what: string): void {
+  getManager()?.cancelScheduledSwitch(record.id, part);
+  ctx.ui.notify(`${record.id.slice(0, SHORT_ID_LENGTH)} keeps its ${what}`, "info");
+  done();
+}
+
+/** Pick the model a live agent uses, and from when on. Escape returns to the agent's actions. */
+function buildModelPicker(setup: PickerSetup, modelOptions: readonly string[]): Component {
+  const { ctx, record, theme, setActive, back, done } = setup;
+  const shortId = record.id.slice(0, SHORT_ID_LENGTH);
+  const current = record.execution.session?.model;
+  const currentKey = current ? `${current.provider}/${current.id}` : null;
+  const scheduled = record.execution.scheduledSwitch?.model;
+  const store = getStore();
+  const options = buildModelOptions([...modelOptions], currentKey, extractConfiguredModels(store.agentConfigSnapshot()))
+    // "(inherits parent)" names no model: a running agent already has one.
+    .filter((o) => o.value !== "(inherits parent)");
+  if (scheduled) {
+    options.unshift({
+      value: CANCEL_SCHEDULED,
+      label: `Cancel scheduled change to ${scheduled.provider}/${scheduled.id}`,
+    });
+  }
+  const picker = new SearchableSelectDialog(
+    options,
+    currentKey,
+    {
+      onSelect: async (value) => {
+        if (value === CANCEL_SCHEDULED) {
+          cancelScheduledSwitch(setup, "model", "model");
+          return;
+        }
+        const parsed = parseModelKey(value);
+        const model = parsed ? ctx.modelRegistry.find(parsed.provider, parsed.modelId) : undefined;
+        if (!model) {
+          ctx.ui.notify(`Model ${value} not found`, "error");
+          back();
+          return;
+        }
+        const applyNow = async () => {
+          const error = await getManager()?.setModel(record.id, model);
+          if (error) ctx.ui.notify(`Could not change the model of ${shortId}: ${error}`, "error");
+          else ctx.ui.notify(`${shortId} uses ${value} from its next request`, "info");
+          done();
+        };
+        if (value === currentKey) {
+          await applyNow();
+          return;
+        }
+        const { provider, id, name } = model;
+        setActive(
+          buildWhenPicker(
+            setup,
+            `Change the model of ${shortId} to ${value}:`,
+            (when) => {
+              if (when === "now") void applyNow();
+              else scheduleSwitch(setup, { model: { provider, id, name } }, "model", value);
+            },
+            () => setActive(picker),
+          ),
+        );
+      },
+      onCancel: back,
+    },
+    theme,
+  );
+  return picker;
+}
+
+/** Pick the reasoning level a live agent uses, and from when on; only levels its model, or the scheduled one, supports. */
+function buildThinkingPicker(setup: PickerSetup): Component {
+  const { ctx, record, theme, setActive, back, done } = setup;
+  const shortId = record.id.slice(0, SHORT_ID_LENGTH);
+  const session = record.execution.session;
+  const scheduled = record.execution.scheduledSwitch;
+  const nextModel = scheduled?.model && ctx.modelRegistry.find(scheduled.model.provider, scheduled.model.id);
+  const models = [session?.model, nextModel].filter((model) => model !== undefined);
+  const supported = VALID_THINKING_LEVELS.filter((level) =>
+    models.some((model) => getSupportedThinkingLevels(model).includes(level)),
+  );
+  const items: SelectItem[] = supported.map((level) => ({
+    value: level,
+    label: level === session?.thinkingLevel ? `${level} (current)` : level,
+    description: !models.some((model) => model.reasoning) ? "(not supported by this model)" : undefined,
+  }));
+  if (scheduled?.thinkingLevel) {
+    items.unshift({ value: CANCEL_SCHEDULED, label: `Cancel scheduled change to ${scheduled.thinkingLevel}` });
+  }
+  const list = new SelectList(items, 10, buildSelectListTheme(theme));
+  const currentIndex = items.findIndex((item) => item.value === session?.thinkingLevel);
+  if (currentIndex > 0) list.setSelectedIndex(currentIndex);
+  list.onSelect = (item) => {
+    if (item.value === CANCEL_SCHEDULED) {
+      cancelScheduledSwitch(setup, "thinkingLevel", "thinking level");
+      return;
+    }
+    const level = item.value as ThinkingLevel;
+    const applyNow = () => {
+      const result = getManager()?.setThinkingLevel(record.id, level);
+      if (!result || "error" in result) {
+        ctx.ui.notify(`Could not change the thinking level of ${shortId}: ${result?.error ?? "no manager"}`, "error");
+      } else {
+        ctx.ui.notify(`${shortId} thinks at ${result.level} from its next request`, "info");
+      }
+      done();
+    };
+    if (level === session?.thinkingLevel) {
+      applyNow();
+      return;
+    }
+    setActive(
+      buildWhenPicker(
+        setup,
+        `Change the thinking level of ${shortId} to ${level}:`,
+        (when) => {
+          if (when === "now") applyNow();
+          else scheduleSwitch(setup, { thinkingLevel: level }, "thinking level", level);
+        },
+        () => setActive(list),
+      ),
+    );
+  };
+  list.onCancel = back;
+  return list;
+}
+
 /**
  * Build a SelectList of actions for a single agent (view result/error/snapshot,
  * steer, stop) for use as a submenu inside a delegating component.
  * @param done — return to the parent agent list (cancel / no actions).
  * @param setActive — swap the delegating component's active child (steer input).
  * @param onClose — close the entire menu (stop).
+ * @param modelOptions — "provider/model-id" strings the model of a live agent can be switched to.
  */
 export function buildAgentActionsList(
   ctx: ExtensionCommandContext,
@@ -161,6 +374,7 @@ export function buildAgentActionsList(
   done: () => void,
   setActive: (c: Component) => void,
   onClose: () => void,
+  modelOptions: readonly string[] = [],
 ): SelectList {
   const items: SelectItem[] = [];
   const shortId = record.id.slice(0, SHORT_ID_LENGTH);
@@ -192,6 +406,17 @@ export function buildAgentActionsList(
     if (!record.workflow) {
       // An agent awaiting input is continued, not steered: the message resumes it.
       items.push({ value: "steer", label: awaiting ? "Continue" : "Steer" });
+      // Takes effect with the agent's next request; a request already running finishes as it started.
+      const scheduled = record.execution.scheduledSwitch;
+      const nextModel = scheduled?.model && `${scheduled.model.provider}/${scheduled.model.id}`;
+      if (hasSession) {
+        items.push({ value: "model", label: `Change model: ${changeLabel(modelLabel(record), nextModel)}` });
+      }
+      // The levels on offer are the model's: no model, no list.
+      if (record.execution.session?.model) {
+        const level = changeLabel(record.execution.session.thinkingLevel, scheduled?.thinkingLevel);
+        items.push({ value: "thinking", label: `Change thinking level: ${level}` });
+      }
       items.push({ value: "chat", label: `Chat mode: ${record.lifecycle.chatMode ? "ON" : "OFF"}` });
       if (awaiting && record.lifecycle.chatMode) items.push({ value: "submit", label: "Submit to the main agent" });
     }
@@ -207,6 +432,7 @@ export function buildAgentActionsList(
   }
 
   const list = new SelectList(items, 10, buildSelectListTheme(theme));
+  const pickerSetup = { ctx, record, theme, setActive, back: () => setActive(list), done };
   list.onSelect = async (item) => {
     if (item.value === "view-snapshot" || item.value === "view-conversation" || item.value === "view-details") {
       // pi never awaits a selection callback, so a rejection here would end the process: the session a
@@ -234,6 +460,10 @@ export function buildAgentActionsList(
       };
       input.onEscape = () => setActive(list);
       setActive(input);
+    } else if (item.value === "model") {
+      setActive(buildModelPicker(pickerSetup, modelOptions));
+    } else if (item.value === "thinking") {
+      setActive(buildThinkingPicker(pickerSetup));
     } else if (item.value === "chat") {
       const enabled = !record.lifecycle.chatMode;
       getManager()?.setChatMode(record.id, enabled);
@@ -258,7 +488,10 @@ export function buildAgentActionsList(
   return list;
 }
 
-export async function showRunningAgentsMenu(ctx: ExtensionCommandContext): Promise<void> {
+export async function showRunningAgentsMenu(
+  ctx: ExtensionCommandContext,
+  modelOptions: readonly string[] = [],
+): Promise<void> {
   const agents = getManager()?.listAgents() ?? [];
   if (agents.length === 0) {
     ctx.ui.notify("No agents have been spawned this session", "info");
@@ -363,6 +596,7 @@ export async function showRunningAgentsMenu(ctx: ExtensionCommandContext): Promi
           },
           delegator.setActive.bind(delegator),
           () => done(undefined),
+          modelOptions,
         );
         delegator.setActive(actionsList);
       }

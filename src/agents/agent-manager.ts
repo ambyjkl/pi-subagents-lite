@@ -6,6 +6,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Model } from "@earendil-works/pi-ai";
 import { continueAgentSession, runAgent, type RunResult } from "./agent-runner.ts";
 import { disposeChildSession } from "./session-teardown.ts";
 import { reapSessionProcesses } from "./process-reaper.ts";
@@ -18,9 +19,11 @@ import {
   type AgentStatus,
   type AgentRecord,
   type RunCallbacks,
+  type ScheduledSwitch,
   type StopInitiator,
   type WatchdogStopDetail,
   type SpawnConfig,
+  type ThinkingLevel,
   type WorkflowRunInfo,
   type WorkflowSettlementStatus,
 } from "../types.ts";
@@ -75,6 +78,9 @@ type OnAgentStart = (record: AgentRecord) => void;
 type OnRecordTouched = (record: AgentRecord) => void;
 /** A settled agent was prompted again: by the user directly, or by the main agent's MessageAgent. */
 type OnAgentResume = (record: AgentRecord, by: ResumeInitiator) => void;
+
+/** A scheduled switch was applied after a compaction, or could not be, for the reason in `error`. */
+type OnScheduledSwitch = (record: AgentRecord, scheduled: ScheduledSwitch, error?: string) => void;
 
 /** Who sent the message that resumed a settled agent, or steered a running one. */
 export type ResumeInitiator = "user" | "agent";
@@ -157,6 +163,7 @@ export class AgentManager {
   private onStart?: OnAgentStart;
   private onRecordTouched?: OnRecordTouched;
   private onResume?: OnAgentResume;
+  private onScheduledSwitch?: OnScheduledSwitch;
 
   /** Completion-gate resolvers for every spawned record, keyed by agent id. The gate
    * (record.execution.promise) is created at spawn and opened exactly once at the record's
@@ -411,6 +418,7 @@ export class AgentManager {
       projectTrusted: options.projectTrusted,
       signal: record.execution.abortController!.signal,
       onBackgroundPromotion: options.onBackgroundPromotion,
+      beforeRequest: () => record.execution.switching,
       ...this.runTrackingCallbacks(record, options, (turnCount) => {
         record.stats.turnCount = turnCount;
         options.onTurnEnd?.(turnCount);
@@ -607,6 +615,11 @@ export class AgentManager {
     this.onResume = cb;
   }
 
+  /** Observe the outcome of every scheduled model or thinking-level change. */
+  setOnScheduledSwitch(cb: OnScheduledSwitch): void {
+    this.onScheduledSwitch = cb;
+  }
+
   /** Get the session-level cumulative agent cost. Survives record removal (Clear/dispose). */
   getTotalAgentCost(): number {
     return this.totalAgentCost;
@@ -645,6 +658,7 @@ export class AgentManager {
       },
       onCompaction: (info) => {
         record.stats.compactionCount++;
+        if (record.execution.scheduledSwitch) record.execution.switching = this.applyScheduledSwitch(record);
         forward?.onCompaction?.(info);
       },
       onTextDelta: (delta: string, fullText: string) => {
@@ -723,6 +737,100 @@ export class AgentManager {
       }
     }
     return this.continueSettledAgent(record, message, source);
+  }
+
+  /**
+   * Switch the model of a live agent (running, or awaiting input) for its next request; a request
+   * already in flight finishes on the model it started with. The thinking level the agent had is kept
+   * and clamped to what the new model supports, since pi would otherwise reset it to its own default
+   * on a model switch. The slot the agent holds stays with its spawn-time model. A scheduled model
+   * change is dropped. Returns why it could not be done, or undefined.
+   */
+  async setModel(id: string, model: Model<any>): Promise<string | undefined> {
+    const session = this.switchableSession(id);
+    if (typeof session === "string") return session;
+    const level = session.thinkingLevel;
+    try {
+      await session.setModel(model);
+      session.setThinkingLevel(level);
+    } catch (err) {
+      return errorMessage(err);
+    }
+    this.cancelScheduledSwitch(id, "model");
+    return undefined;
+  }
+
+  /**
+   * Switch the reasoning level of a live agent (running, or awaiting input) for its next request.
+   * Returns the level now in effect, which is the nearest one the model supports, or why it could not
+   * be done. A scheduled level change is dropped.
+   */
+  setThinkingLevel(id: string, level: ThinkingLevel): { level: ThinkingLevel } | { error: string } {
+    const session = this.switchableSession(id);
+    if (typeof session === "string") return { error: session };
+    try {
+      session.setThinkingLevel(level);
+    } catch (err) {
+      return { error: errorMessage(err) };
+    }
+    this.cancelScheduledSwitch(id, "thinkingLevel");
+    return { level: session.thinkingLevel };
+  }
+
+  /**
+   * Change the model or the thinking level of a live agent right after its next compaction, when the
+   * cache of its context is lost anyway. The two are scheduled separately and applied together; a later
+   * change replaces an earlier one of the same kind. Returns why it could not be done, or undefined.
+   */
+  scheduleSwitch(id: string, change: ScheduledSwitch): string | undefined {
+    const session = this.switchableSession(id);
+    if (typeof session === "string") return session;
+    const record = this.agents.get(id)!;
+    record.execution.scheduledSwitch = { ...record.execution.scheduledSwitch, ...change };
+    return undefined;
+  }
+
+  /** Drop a scheduled change; the agent keeps what it uses now. */
+  cancelScheduledSwitch(id: string, part: keyof ScheduledSwitch): void {
+    const record = this.agents.get(id);
+    if (!record?.execution.scheduledSwitch?.[part]) return;
+    const { [part]: _dropped, ...rest } = record.execution.scheduledSwitch;
+    record.execution.scheduledSwitch = Object.keys(rest).length > 0 ? rest : undefined;
+  }
+
+  /** The agent has just compacted. If the model cannot be set, nothing is changed and nothing stays scheduled. */
+  private async applyScheduledSwitch(record: AgentRecord): Promise<void> {
+    const { session, scheduledSwitch } = record.execution;
+    if (!session || !scheduledSwitch) return;
+    record.execution.scheduledSwitch = undefined;
+    let error: string | undefined;
+    try {
+      const level = scheduledSwitch.thinkingLevel ?? session.thinkingLevel;
+      if (scheduledSwitch.model) {
+        const { provider, id } = scheduledSwitch.model;
+        const model = session.modelRuntime.getModel(provider, id);
+        if (!model) throw new Error("the model is not available any more");
+        await session.setModel(model);
+      }
+      session.setThinkingLevel(level);
+    } catch (err) {
+      error = errorMessage(err);
+    }
+    try {
+      this.onScheduledSwitch?.(record, scheduledSwitch, error);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** The session of a live agent whose model settings can change, or the reason it has none. */
+  private switchableSession(id: string): AgentSession | string {
+    const record = this.agents.get(id);
+    if (!record) return "agent not found";
+    if (record.workflow) return "a workflow run has no model to change";
+    const { status } = record.lifecycle;
+    if (status !== "running" && status !== "awaiting_input") return `agent is ${status}`;
+    return record.execution.session ?? "agent has not started yet";
   }
 
   /** Switch chat mode (ADR-0015). It only changes what the next plain turn end does, so it is allowed in any state. */

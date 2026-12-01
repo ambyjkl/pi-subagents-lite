@@ -16,7 +16,7 @@ import { agentColorAnsi } from "../agent-color.ts";
 import { getStore } from "../shell.ts";
 import type { SubagentType } from "../agents/types.ts";
 import type { AgentRecord, AgentStatus, WorkflowRunInfo } from "../types.ts";
-import { isActiveRecord, SHORT_ID_LENGTH, statusLabel } from "../types.ts";
+import { isActiveRecord, isLiveRecord, SHORT_ID_LENGTH, statusLabel } from "../types.ts";
 import type { Theme } from "./types.ts";
 import { plainText } from "./sanitize.ts";
 import { firstPromptLine } from "../utils.ts";
@@ -441,10 +441,19 @@ export function resolveAgentModelLabel(a: AgentRecord, style: "id" | "name"): st
   return a.display.invocation?.modelName?.trim() || undefined;
 }
 
+/** `current → next` for a change that waits for the agent's next compaction. */
+function withScheduled(current: string | undefined, next: string | undefined): string | undefined {
+  return current && next ? `${current} → ${next}` : current;
+}
+
 export function resolveAgentModelThinking(a: AgentRecord, style: "id" | "name"): { model?: string; thinking?: string } {
   const model = resolveAgentModelLabel(a, style);
   const thinking = a.execution.session?.thinkingLevel ?? a.display.invocation?.thinkingLevel;
-  return { model, thinking };
+  const scheduled = isLiveRecord(a) ? a.execution.scheduledSwitch : undefined;
+  return {
+    model: withScheduled(model, resolveModelLabel(style, scheduled?.model?.name, scheduled?.model?.id)),
+    thinking: withScheduled(thinking, scheduled?.thinkingLevel),
+  };
 }
 
 /** Where a record lives, as the card's metadata line shows it: worktree, then output file. */

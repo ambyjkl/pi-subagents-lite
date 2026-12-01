@@ -135,6 +135,15 @@ export interface CompactionInfo {
   tokensBefore: number;
 }
 
+/**
+ * A model or thinking-level change that waits for the agent's next compaction: until then it would
+ * re-send the whole context uncached, and the compaction discards that cache anyway.
+ */
+export interface ScheduledSwitch {
+  model?: { provider: string; id: string; name: string };
+  thinkingLevel?: ThinkingLevel;
+}
+
 // --- Sub-object interfaces for decomposed AgentRecord ---
 
 export type AgentStatus =
@@ -246,6 +255,10 @@ export interface AgentExecutionState {
   promise?: Promise<string>;
   /** Steering messages queued before the session was ready. */
   pendingSteers?: string[];
+  /** Applied right after the agent's next compaction. */
+  scheduledSwitch?: ScheduledSwitch;
+  /** The latest scheduled switch being applied; the agent's next request waits for it. Never rejects. */
+  switching?: Promise<void>;
   /** Lifecycle wrapper for the output file stream. */
   outputLog?: AgentOutputLog;
   /**

@@ -303,6 +303,32 @@ describe("buildMetadataLineParts", () => {
       expect(parts[0]).toBe("claude-3-haiku");
     });
   });
+
+  describe("a change scheduled for after the next compaction", () => {
+    const agent = (status: AgentRecord["lifecycle"]["status"]) =>
+      makeAgentRecord({
+        lifecycle: { status, startedAt: 1, started: true },
+        execution: {
+          settled: false,
+          settlementCount: 0,
+          session: asAgentSession({ model: { id: "claude-3-haiku", name: "Haiku" }, thinkingLevel: "high" }),
+          scheduledSwitch: { model: { provider: "openai", id: "gpt-4o", name: "GPT-4o" }, thinkingLevel: "low" },
+        },
+      });
+
+    it("is shown with an arrow, in the chosen display style", () => {
+      expect(buildMetadataLineParts(agent("running"), "name", undefined, "metadata")).toEqual([
+        "Haiku → GPT-4o • high → low",
+      ]);
+      expect(buildMetadataLineParts(agent("awaiting_input"), "id", undefined, "metadata")).toEqual([
+        "claude-3-haiku → gpt-4o • high → low",
+      ]);
+    });
+
+    it("is not shown on a finished agent, which may never compact again", () => {
+      expect(buildMetadataLineParts(agent("completed"), "name", undefined, "metadata")).toEqual(["Haiku • high"]);
+    });
+  });
 });
 
 describe("describeActivity", () => {

@@ -1,4 +1,4 @@
-import { isLiveRecord, type AgentRecord } from "./types.ts";
+import { isLiveRecord, SHORT_ID_LENGTH, type AgentRecord } from "./types.ts";
 
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -78,6 +78,19 @@ export function ensureManagerAndWidget(): void {
       coordinator.onAgentResumed(record, by);
       invalidateAgentRow(record.id);
       getWidget()?.update();
+    });
+
+    // A change the user scheduled takes effect while they are doing something else.
+    newManager.setOnScheduledSwitch((record, scheduled, error) => {
+      repaintRow(record);
+      const shortId = record.id.slice(0, SHORT_ID_LENGTH);
+      const { model, thinkingLevel } = record.execution.session ?? {};
+      const current = `${model?.provider}/${model?.id} • ${thinkingLevel}`;
+      const wanted = scheduled.model ? `${scheduled.model.provider}/${scheduled.model.id}` : scheduled.thinkingLevel;
+      const text = error
+        ? `Could not switch ${shortId} to ${wanted} after its compaction: ${error}. It stays on ${current}`
+        : `${shortId} compacted its context and now uses ${current}`;
+      getSessionCtx()?.ui?.notify(text, error ? "error" : "info");
     });
   }
 

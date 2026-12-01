@@ -283,6 +283,7 @@ export interface MockSession {
   messages: AgentSession["messages"];
   agent: {
     onPayload?: (payload: unknown, model: Model<Api>) => Record<string, unknown> | Promise<Record<string, unknown>>;
+    prepareRequest?: (request: unknown, signal?: AbortSignal) => Promise<unknown>;
   };
   _getListeners: () => Array<(event: unknown) => void>;
   _isRetryableError?: (message: { stopReason?: string; errorMessage?: string }) => boolean;

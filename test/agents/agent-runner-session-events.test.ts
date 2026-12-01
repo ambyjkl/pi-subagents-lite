@@ -38,6 +38,28 @@ describe("runAgent — codex stream error retry wiring", () => {
   });
 });
 
+describe("runAgent — beforeRequest", () => {
+  it("holds every model request back until it is done, and then prepares it as pi does", async () => {
+    resetMocks();
+    fakePi.exec.mockResolvedValue({ code: 0, stdout: "true" });
+    const session = createMockSession();
+    session.getActiveToolNames.mockReturnValue(["read"]);
+    const prepared = { model: "read from the agent state" };
+    const piHook = vi.fn(async () => prepared);
+    session.agent = { prepareRequest: piHook };
+    mockModules.mockCreateAgentSession.mockResolvedValue({ session, extensionsResult: {} });
+    let release!: () => void;
+    const beforeRequest = () => new Promise<void>((resolve) => (release = resolve));
+    await runAgent(fakeCtx(), "test-agent", "do something", { pi: fakePi, beforeRequest });
+
+    const request = session.agent.prepareRequest!({}, undefined);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(piHook).not.toHaveBeenCalled();
+    release();
+    await expect(request).resolves.toBe(prepared);
+  });
+});
+
 /* ------------------------------------------------------------------ */
 /*  subscribeToSessionEvents — event forwarding                        */
 /* ------------------------------------------------------------------ */

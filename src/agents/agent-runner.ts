@@ -110,6 +110,8 @@ interface RunOptions extends RunTunables, RunCallbacks {
   /** Manager-assigned id; suffixes session name to disambiguate parallel spawns (e.g. `Explore#a1b2c3d4`). */
   agentId?: string;
   onBackgroundPromotion?: () => void;
+  /** Awaited before every model request, which then uses the session's model and thinking level at that point. */
+  beforeRequest?: () => Promise<void> | undefined;
   cwd?: string;
   /**
    * Trust state for the target project. False = ignore the target's project
@@ -602,6 +604,16 @@ async function initSession(setup: SessionSetup): Promise<AgentSession> {
   const result = await createAgentSession(sessionOpts);
   const session = result.session;
   patchRetryClassifier(session);
+
+  const { beforeRequest } = options;
+  if (beforeRequest) {
+    // pi's own hook reads the model and level from the agent state, so it has to come after.
+    const prepareRequest = session.agent.prepareRequest;
+    session.agent.prepareRequest = async (request, signal) => {
+      await beforeRequest();
+      return (await prepareRequest?.(request, signal)) || undefined;
+    };
+  }
 
   // Inject the output-limit field into provider payloads; spawn-time value wins
   // over agent config. Location per request, per pi's per-API algorithm:

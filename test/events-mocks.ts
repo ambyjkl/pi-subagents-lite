@@ -72,6 +72,7 @@ function agentManagerMock(hooks: AgentManagerMockHooks = {}) {
       setOnResume(cb: (record: { id: string }, by: "user" | "agent") => void): void {
         hooks.onSetOnResume?.(cb);
       }
+      setOnScheduledSwitch(): void {}
       listAgents(): AgentRecord[] {
         return [];
       }
