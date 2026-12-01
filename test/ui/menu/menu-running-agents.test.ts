@@ -7,14 +7,15 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vite-plus/test";
-import { mockModules, resetConfig } from "../../menu-mock-setup.js";
+import { mockModules, resetConfig, selectDialogInstances, resetSelectDialogInstances } from "../../menu-mock-setup.js";
 import { createMockCtx, type ComponentFactory } from "../../menu-test-helpers.js";
 import { asAgentSession, selectListView } from "../../pi-boundaries.js";
 import { expectNoTerminalControls } from "../../fixtures.js";
-import { defaultTheme } from "../../mock-utils.js";
+import { defaultModelRegistry, defaultTheme } from "../../mock-utils.js";
 import type { AgentRecord, AgentDisplayInfo, AgentExecutionState, AgentLifecycle } from "../../../src/types.js";
-import type { Component, Input, SelectItem, SelectListTheme } from "@earendil-works/pi-tui";
+import type { Component, Input, SelectItem, SelectList, SelectListTheme } from "@earendil-works/pi-tui";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 
 /** The mocked SelectList surface the tests drive: the items the menu built
  * plus the selection state the navigation tests step by hand. */
@@ -49,6 +50,9 @@ vi.mock("@earendil-works/pi-tui", async (importActual) => {
         this.items = items;
         this.maxVisible = maxVisible;
         selectListCalls.push(this);
+      }
+      setSelectedIndex(index: number) {
+        this.selectedIndex = index;
       }
       render() {
         return [];
@@ -974,6 +978,7 @@ describe("agent awaiting input (ADR-0015)", () => {
       { value: "view-conversation", label: "View conversation" },
       { value: "view-result", label: "View result" },
       { value: "steer", label: "Continue" },
+      { value: "model", label: "Change model: unknown" },
       { value: "chat", label: "Chat mode: OFF" },
       { value: "stop", label: "Stop" },
     ]);
@@ -996,6 +1001,7 @@ describe("agent awaiting input (ADR-0015)", () => {
       "view-conversation",
       "view-result",
       "steer",
+      "model",
       "chat",
       "submit",
       "stop",
@@ -1124,5 +1130,230 @@ describe("agent awaiting input (ADR-0015)", () => {
     await showRunningAgentsMenu(createMockCtx());
 
     expect(selectListCalls[0].items.map((i) => i.value)).toEqual(["agent-w"]);
+  });
+});
+
+describe("changing the model or thinking level of a live agent", () => {
+  const model = { provider: "anthropic", id: "claude-sonnet-4-20250514", reasoning: true };
+  const live = (overrides: RecordOverrides = {}) =>
+    makeRecord({
+      id: "agent-m",
+      lifecycle: { status: "running", startedAt: Date.now() - 20000, started: true },
+      execution: {
+        session: asAgentSession({ messages: [], subscribe: vi.fn(() => () => {}), model, thinkingLevel: "high" }),
+      },
+      result: "",
+      ...overrides,
+    });
+  const modelOptions = ["anthropic/claude-sonnet-4-20250514", "openai/gpt-4o"];
+  const known: Record<string, { provider: string; id: string }> = {
+    "anthropic/claude-sonnet-4-20250514": model,
+    "openai/gpt-4o": { provider: "openai", id: "gpt-4o" },
+  };
+  /** A context whose registry resolves the models /agents lists, as pi's does. */
+  const ctxWithRegistry = () =>
+    createMockCtx([], [], [], {
+      modelRegistry: defaultModelRegistry({
+        find: vi.fn((provider: string, id: string) => known[`${provider}/${id}`]),
+      }),
+    });
+  const values = (list: SelectList) => selectListView(list).items.map((i) => i.value);
+
+  beforeEach(() => {
+    selectListCalls = [];
+    resetSelectDialogInstances();
+    vi.clearAllMocks();
+  });
+
+  it("offers both next to Steer, showing what the agent uses now", () => {
+    const list = buildAgentActionsList(
+      createMockCtx(),
+      live(),
+      defaultTheme,
+      () => {},
+      () => {},
+      () => {},
+      modelOptions,
+    );
+
+    expect(selectListView(list).items).toEqual([
+      { value: "view-snapshot", label: "View snapshot" },
+      { value: "steer", label: "Steer" },
+      { value: "model", label: "Change model: anthropic/claude-sonnet-4-20250514" },
+      { value: "thinking", label: "Change thinking level: high" },
+      { value: "chat", label: "Chat mode: OFF" },
+      { value: "stop", label: "Stop" },
+    ]);
+  });
+
+  it("offers both for an agent awaiting input", () => {
+    const record = live({ lifecycle: { status: "awaiting_input", startedAt: 1, completedAt: 2, started: true } });
+    const list = buildAgentActionsList(
+      createMockCtx(),
+      record,
+      defaultTheme,
+      () => {},
+      () => {},
+      () => {},
+    );
+
+    expect(values(list)).toEqual(expect.arrayContaining(["model", "thinking"]));
+  });
+
+  it.each<[string, RecordOverrides]>([
+    ["a queued agent, which has no session", { lifecycle: { status: "queued" as const, startedAt: 1 }, execution: {} }],
+    ["a finished agent", { lifecycle: { status: "completed" as const, startedAt: 1, completedAt: 2 } }],
+    ["a workflow run", { workflow: { name: "audit", prompt: "audit", remoteId: "wf-1" } }],
+  ])("does not offer them for %s", (_name, overrides) => {
+    const list = buildAgentActionsList(
+      createMockCtx(),
+      live(overrides),
+      defaultTheme,
+      () => {},
+      () => {},
+      () => {},
+    );
+
+    expect(values(list)).not.toContain("model");
+    expect(values(list)).not.toContain("thinking");
+  });
+
+  it("lists the models to pick from without (inherits parent), and applies the pick", async () => {
+    const ctx = ctxWithRegistry();
+    const done = vi.fn();
+    const setActive = vi.fn();
+    const list = buildAgentActionsList(ctx, live(), defaultTheme, done, setActive, () => {}, modelOptions);
+
+    await list.onSelect!({ value: "model", label: "" });
+
+    expect(selectDialogInstances).toHaveLength(1);
+    expect(setActive).toHaveBeenCalledWith(selectDialogInstances[0]);
+    // The agent's current model comes first, then the rest; "(inherits parent)" names no model.
+    expect(selectDialogInstances[0].items.map((o) => o.value)).toEqual(modelOptions);
+
+    await selectDialogInstances[0].callbacks.onSelect("openai/gpt-4o");
+
+    expect(mockModules.mockManager.setModel).toHaveBeenCalledWith("agent-m", expect.objectContaining({ id: "gpt-4o" }));
+    expect(ctx.ui.notify).toHaveBeenCalledWith("agent-m uses openai/gpt-4o from its next request", "info");
+    expect(done).toHaveBeenCalled();
+  });
+
+  it("goes back to the agent's actions when the model picker is cancelled", async () => {
+    const setActive = vi.fn();
+    const list = buildAgentActionsList(
+      createMockCtx(),
+      live(),
+      defaultTheme,
+      () => {},
+      setActive,
+      () => {},
+      modelOptions,
+    );
+    await list.onSelect!({ value: "model", label: "" });
+
+    selectDialogInstances[0].callbacks.onCancel();
+
+    expect(setActive).toHaveBeenLastCalledWith(list);
+    expect(mockModules.mockManager.setModel).not.toHaveBeenCalled();
+  });
+
+  it("says so when the manager cannot switch the model", async () => {
+    mockModules.mockManager.setModel.mockResolvedValueOnce("No API key for openai/gpt-4o");
+    const ctx = ctxWithRegistry();
+    const list = buildAgentActionsList(
+      ctx,
+      live(),
+      defaultTheme,
+      () => {},
+      () => {},
+      () => {},
+      modelOptions,
+    );
+    await list.onSelect!({ value: "model", label: "" });
+
+    await selectDialogInstances[0].callbacks.onSelect("openai/gpt-4o");
+
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      "Could not change the model of agent-m: No API key for openai/gpt-4o",
+      "error",
+    );
+  });
+
+  it("does not switch to a model the registry does not know", async () => {
+    const ctx = ctxWithRegistry();
+    const setActive = vi.fn();
+    const list = buildAgentActionsList(
+      ctx,
+      live(),
+      defaultTheme,
+      () => {},
+      setActive,
+      () => {},
+      modelOptions,
+    );
+    await list.onSelect!({ value: "model", label: "" });
+
+    await selectDialogInstances[0].callbacks.onSelect("nobody/ghost");
+
+    expect(mockModules.mockManager.setModel).not.toHaveBeenCalled();
+    expect(ctx.ui.notify).toHaveBeenCalledWith("Model nobody/ghost not found", "error");
+    expect(setActive).toHaveBeenLastCalledWith(list);
+  });
+
+  it("lists only the levels the agent's model supports, marks the current one, and applies the pick", async () => {
+    const ctx = ctxWithRegistry();
+    const done = vi.fn();
+    const setActive = vi.fn();
+    const list = buildAgentActionsList(ctx, live(), defaultTheme, done, setActive, () => {}, modelOptions);
+    selectListCalls = [];
+
+    await list.onSelect!({ value: "thinking", label: "" });
+
+    const picker = selectListCalls[0];
+    expect(setActive).toHaveBeenCalledWith(picker);
+    expect(picker.items.map((i) => i.value)).toEqual(getSupportedThinkingLevels(model as never));
+    expect(picker.items.find((i) => i.value === "high")?.label).toBe("high (current)");
+    expect(picker.items[picker.selectedIndex].value).toBe("high");
+
+    picker.onSelect!({ value: "low", label: "low" });
+
+    expect(mockModules.mockManager.setThinkingLevel).toHaveBeenCalledWith("agent-m", "low");
+    // What the session ended on, which is not always what was asked for.
+    expect(ctx.ui.notify).toHaveBeenCalledWith("agent-m thinks at high from its next request", "info");
+    expect(done).toHaveBeenCalled();
+  });
+
+  it("reports a thinking-level change the manager refused", () => {
+    mockModules.mockManager.setThinkingLevel.mockReturnValueOnce({ error: "agent is completed" });
+    const ctx = ctxWithRegistry();
+    const list = buildAgentActionsList(
+      ctx,
+      live(),
+      defaultTheme,
+      () => {},
+      () => {},
+      () => {},
+      modelOptions,
+    );
+    list.onSelect!({ value: "thinking", label: "" });
+
+    selectListCalls[selectListCalls.length - 1].onSelect!({ value: "low", label: "low" });
+
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      "Could not change the thinking level of agent-m: agent is completed",
+      "error",
+    );
+  });
+
+  it("passes the model options from the /agents menu down to the actions", async () => {
+    mockModules.mockManager.listAgents.mockReturnValue([live()]);
+    const ctx = ctxWithRegistry();
+    await showRunningAgentsMenu(ctx, modelOptions);
+    selectListCalls[0].onSelect!({ value: "agent-m", label: "" });
+
+    const actions = selectListCalls[selectListCalls.length - 1];
+    await actions.onSelect!({ value: "model", label: "" });
+
+    expect(selectDialogInstances[0].items.map((o) => o.value)).toEqual(modelOptions);
   });
 });

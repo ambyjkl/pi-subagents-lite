@@ -6,6 +6,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Model } from "@earendil-works/pi-ai";
 import { continueAgentSession, runAgent, type RunResult } from "./agent-runner.ts";
 import { disposeChildSession, reapChildSessionProcesses } from "./session-teardown.ts";
 import { AgentOutputLog } from "./output-file.ts";
@@ -20,6 +21,7 @@ import {
   type StopInitiator,
   type WatchdogStopDetail,
   type SpawnConfig,
+  type ThinkingLevel,
   type WorkflowRunInfo,
   type WorkflowSettlementStatus,
 } from "../types.ts";
@@ -719,6 +721,52 @@ export class AgentManager {
       }
     }
     return this.continueSettledAgent(record, message, source);
+  }
+
+  /**
+   * Switch the model of a live agent (running, or awaiting input) for its next request; a request
+   * already in flight finishes on the model it started with. The thinking level the agent had is kept
+   * and clamped to what the new model supports, since pi would otherwise reset it to its own default
+   * on a model switch. The slot the agent holds stays with its spawn-time model. Returns why it could
+   * not be done, or undefined.
+   */
+  async setModel(id: string, model: Model<any>): Promise<string | undefined> {
+    const session = this.switchableSession(id);
+    if (typeof session === "string") return session;
+    const level = session.thinkingLevel;
+    try {
+      await session.setModel(model);
+      session.setThinkingLevel(level);
+      return undefined;
+    } catch (err) {
+      return errorMessage(err);
+    }
+  }
+
+  /**
+   * Switch the reasoning level of a live agent (running, or awaiting input) for its next request.
+   * Returns the level now in effect, which is the nearest one the model supports, or why it could not
+   * be done.
+   */
+  setThinkingLevel(id: string, level: ThinkingLevel): { level: ThinkingLevel } | { error: string } {
+    const session = this.switchableSession(id);
+    if (typeof session === "string") return { error: session };
+    try {
+      session.setThinkingLevel(level);
+      return { level: session.thinkingLevel };
+    } catch (err) {
+      return { error: errorMessage(err) };
+    }
+  }
+
+  /** The session of a live agent whose model settings can change, or the reason it has none. */
+  private switchableSession(id: string): AgentSession | string {
+    const record = this.agents.get(id);
+    if (!record) return "agent not found";
+    if (record.workflow) return "a workflow run has no model to change";
+    const { status } = record.lifecycle;
+    if (status !== "running" && status !== "awaiting_input") return `agent is ${status}`;
+    return record.execution.session ?? "agent has not started yet";
   }
 
   /** Switch chat mode (ADR-0015). It only changes what the next plain turn end does, so it is allowed in any state. */
