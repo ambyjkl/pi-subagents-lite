@@ -49,6 +49,8 @@ const hoisted = vi.hoisted(() => {
     abort: vi.fn(),
     steer: vi.fn(),
     setChatMode: vi.fn(),
+    setModel: vi.fn<AgentManager["setModel"]>(async () => undefined),
+    setThinkingLevel: vi.fn<AgentManager["setThinkingLevel"]>(() => ({ level: "high" })),
     submit: vi.fn(),
     spawn: vi.fn<AgentManager["spawn"]>(() => "agent-id-123"),
     clear: vi.fn(),

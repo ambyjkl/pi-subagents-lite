@@ -27,13 +27,30 @@ import {
   type Component,
   type SelectItem,
 } from "@earendil-works/pi-tui";
-import { isActiveRecord, isLiveRecord, SHORT_ID_LENGTH, statusLabel, type AgentRecord } from "../../types.ts";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import {
+  isActiveRecord,
+  isLiveRecord,
+  SHORT_ID_LENGTH,
+  statusLabel,
+  type AgentRecord,
+  type ThinkingLevel,
+} from "../../types.ts";
+import { parseModelKey } from "../../utils.ts";
+import { SearchableSelectDialog } from "../searchable-select.ts";
 import { openRecordDetails } from "../record-details.ts";
 import { getDisplayName, recordDisplayName, agentBulletPrefix, formatMs } from "../format.ts";
 import { plainText } from "../sanitize.ts";
-import { SEPARATOR_ID, buildSelectListTheme, createDelegatingComponent, installSeparatorSkip } from "./helpers.ts";
+import {
+  SEPARATOR_ID,
+  buildModelOptions,
+  buildSelectListTheme,
+  createDelegatingComponent,
+  extractConfiguredModels,
+  installSeparatorSkip,
+} from "./helpers.ts";
 import { overlayViewportRows } from "../overlay.ts";
-import { getManager } from "../../shell.ts";
+import { getManager, getStore } from "../../shell.ts";
 import type { Theme } from "../types.ts";
 
 /** The frozen text a record ends with, in a scrolling overlay of its own. */
@@ -147,12 +164,91 @@ async function showTextViewer(
   );
 }
 
+/** `provider/model-id` of the model a live agent's session is on. */
+function modelLabel(record: AgentRecord): string {
+  const model = record.execution.session?.model;
+  return model ? `${model.provider}/${model.id}` : "unknown";
+}
+
+/** Pick the model a live agent uses from its next request on. Escape returns to the agent's actions. */
+function buildModelPicker(
+  ctx: ExtensionCommandContext,
+  record: AgentRecord,
+  theme: Theme,
+  modelOptions: readonly string[],
+  back: () => void,
+  done: () => void,
+): Component {
+  const shortId = record.id.slice(0, SHORT_ID_LENGTH);
+  const current = record.execution.session?.model;
+  const currentKey = current ? `${current.provider}/${current.id}` : null;
+  const store = getStore();
+  const options = buildModelOptions([...modelOptions], currentKey, extractConfiguredModels(store.agentConfigSnapshot()))
+    // "(inherits parent)" names no model: a running agent already has one.
+    .filter((o) => o.value !== "(inherits parent)");
+  return new SearchableSelectDialog(
+    options,
+    currentKey,
+    {
+      onSelect: async (value) => {
+        const parsed = parseModelKey(value);
+        const model = parsed ? ctx.modelRegistry.find(parsed.provider, parsed.modelId) : undefined;
+        if (!model) {
+          ctx.ui.notify(`Model ${value} not found`, "error");
+          back();
+          return;
+        }
+        const error = await getManager()?.setModel(record.id, model);
+        if (error) ctx.ui.notify(`Could not change the model of ${shortId}: ${error}`, "error");
+        else ctx.ui.notify(`${shortId} uses ${value} from its next request`, "info");
+        done();
+      },
+      onCancel: back,
+    },
+    theme,
+  );
+}
+
+/** Pick the reasoning level a live agent uses from its next request on; only the levels its model supports. */
+function buildThinkingPicker(
+  ctx: ExtensionCommandContext,
+  record: AgentRecord,
+  theme: Theme,
+  back: () => void,
+  done: () => void,
+): Component {
+  const shortId = record.id.slice(0, SHORT_ID_LENGTH);
+  const session = record.execution.session;
+  const model = session?.model;
+  const supported = model ? getSupportedThinkingLevels(model) : [];
+  const items: SelectItem[] = supported.map((level) => ({
+    value: level,
+    label: level === session?.thinkingLevel ? `${level} (current)` : level,
+    description: !model?.reasoning ? "(not supported by this model)" : undefined,
+  }));
+  const list = new SelectList(items, 10, buildSelectListTheme(theme));
+  const currentIndex = supported.findIndex((level) => level === session?.thinkingLevel);
+  if (currentIndex > 0) list.setSelectedIndex(currentIndex);
+  list.onSelect = (item) => {
+    const result = getManager()?.setThinkingLevel(record.id, item.value as ThinkingLevel);
+    if (!result || "error" in result) {
+      ctx.ui.notify(`Could not change the thinking level of ${shortId}: ${result?.error ?? "no manager"}`, "error");
+    } else {
+      ctx.ui.notify(`${shortId} thinks at ${result.level} from its next request`, "info");
+    }
+    done();
+  };
+  list.onCancel = back;
+  return list;
+}
+
 /**
  * Build a SelectList of actions for a single agent (view result/error/snapshot,
  * steer, stop) for use as a submenu inside a delegating component.
  * @param done — return to the parent agent list (cancel / no actions).
  * @param setActive — swap the delegating component's active child (steer input).
  * @param onClose — close the entire menu (stop).
+ * @param modelOptions — "provider/model-id" strings the model of a live agent can be switched to.
  */
 export function buildAgentActionsList(
   ctx: ExtensionCommandContext,
@@ -161,6 +257,7 @@ export function buildAgentActionsList(
   done: () => void,
   setActive: (c: Component) => void,
   onClose: () => void,
+  modelOptions: readonly string[] = [],
 ): SelectList {
   const items: SelectItem[] = [];
   const shortId = record.id.slice(0, SHORT_ID_LENGTH);
@@ -192,6 +289,12 @@ export function buildAgentActionsList(
     if (!record.workflow) {
       // An agent awaiting input is continued, not steered: the message resumes it.
       items.push({ value: "steer", label: awaiting ? "Continue" : "Steer" });
+      // Takes effect with the agent's next request; a request already running finishes as it started.
+      if (hasSession) items.push({ value: "model", label: `Change model: ${modelLabel(record)}` });
+      // The levels on offer are the model's: no model, no list.
+      if (record.execution.session?.model) {
+        items.push({ value: "thinking", label: `Change thinking level: ${record.execution.session.thinkingLevel}` });
+      }
       items.push({ value: "chat", label: `Chat mode: ${record.lifecycle.chatMode ? "ON" : "OFF"}` });
       if (awaiting && record.lifecycle.chatMode) items.push({ value: "submit", label: "Submit to the main agent" });
     }
@@ -234,6 +337,10 @@ export function buildAgentActionsList(
       };
       input.onEscape = () => setActive(list);
       setActive(input);
+    } else if (item.value === "model") {
+      setActive(buildModelPicker(ctx, record, theme, modelOptions, () => setActive(list), done));
+    } else if (item.value === "thinking") {
+      setActive(buildThinkingPicker(ctx, record, theme, () => setActive(list), done));
     } else if (item.value === "chat") {
       const enabled = !record.lifecycle.chatMode;
       getManager()?.setChatMode(record.id, enabled);
@@ -258,7 +365,10 @@ export function buildAgentActionsList(
   return list;
 }
 
-export async function showRunningAgentsMenu(ctx: ExtensionCommandContext): Promise<void> {
+export async function showRunningAgentsMenu(
+  ctx: ExtensionCommandContext,
+  modelOptions: readonly string[] = [],
+): Promise<void> {
   const agents = getManager()?.listAgents() ?? [];
   if (agents.length === 0) {
     ctx.ui.notify("No agents have been spawned this session", "info");
@@ -363,6 +473,7 @@ export async function showRunningAgentsMenu(ctx: ExtensionCommandContext): Promi
           },
           delegator.setActive.bind(delegator),
           () => done(undefined),
+          modelOptions,
         );
         delegator.setActive(actionsList);
       }

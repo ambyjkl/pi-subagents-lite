@@ -99,7 +99,7 @@ export async function showAgentsMainMenu(ctx: ExtensionCommandContext, modelOpti
   await runSelectMenu(ctx, "Agents", items, async (choice) => {
     switch (choice) {
       case "running":
-        await showRunningAgentsMenu(ctx);
+        await showRunningAgentsMenu(ctx, modelOptions);
         break;
       case "spawn":
         await showSpawnAgentMenu(ctx, modelOptions);
