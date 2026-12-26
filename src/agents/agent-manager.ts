@@ -5,17 +5,22 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Model } from "@earendil-works/pi-ai";
-import { continueAgentSession, runAgent, type RunResult } from "./agent-runner.ts";
+import { continueAgentSession, reopenAgentSession, runAgent, type RunResult } from "./agent-runner.ts";
+import type { AgentPersistence, SavedAgent } from "./agent-persistence.ts";
+import { hasSavedConversation } from "./conversation.ts";
+import { interruptedResumePrompt, undeliveredMessages } from "./interrupted-resume.ts";
 import { disposeChildSession } from "./session-teardown.ts";
 import { reapSessionProcesses } from "./process-reaper.ts";
 import { AgentOutputLog } from "./output-file.ts";
 import { userSteerText } from "./user-steer.ts";
 import { Watchdog } from "./watchdog.ts";
-import { getStore } from "../shell.ts";
+import { getPiInstance, getSessionCtx, getStore } from "../shell.ts";
 import {
   isActiveRecord,
+  isParkedRecord,
   type AgentStatus,
   type AgentRecord,
   type RunCallbacks,
@@ -29,7 +34,7 @@ import {
 import type { SubagentType } from "./types.ts";
 import { getAgentConfig } from "./agent-types.ts";
 import { addUsage, getLifetimeTotal, getSessionContextPercent } from "./usage.ts";
-import { errorMessage, toSingleLine } from "../utils.ts";
+import { errorMessage, findModelInRegistry, toSingleLine } from "../utils.ts";
 import { DEFAULT_GRACE_TURNS } from "../config/config-io.ts";
 
 export const WATCHDOG_TICK_MS = 5_000;
@@ -47,7 +52,8 @@ const DEFAULT_CONCURRENCY_LIMIT = 4;
 
 /**
  * Whether the agent status is terminal. `awaiting_input` is not: the agent is parked for the user,
- * alive and resumable, and Clear is refused until it is stopped or finished (ADR-0015).
+ * alive and resumable, and Clear is refused until it is stopped or finished (ADR-0015). An
+ * `interrupted` agent is open as well, but clearing it is how the user declines to resume it.
  */
 function isTerminalStatus(status: AgentStatus): boolean {
   return status !== "running" && status !== "queued" && status !== "awaiting_input";
@@ -75,8 +81,11 @@ type OnAgentComplete = (record: AgentRecord) => void;
 type OnAgentStart = (record: AgentRecord) => void;
 /** A record's live view changed while no waiter owns the repaint (progress, a note written or cleared). */
 type OnRecordTouched = (record: AgentRecord) => void;
-/** A settled agent was prompted again: by the user directly, or by the main agent's MessageAgent. */
-type OnAgentResume = (record: AgentRecord, by: ResumeInitiator) => void;
+/**
+ * A settled agent was prompted again: by the user directly, or by the main agent's MessageAgent.
+ * Without an initiator, an interrupted agent just carries on with the run it was in.
+ */
+type OnAgentResume = (record: AgentRecord, by?: ResumeInitiator) => void;
 
 /** Who sent the message that resumed a settled agent, or steered a running one. */
 export type ResumeInitiator = "user" | "agent";
@@ -109,6 +118,8 @@ interface SpawnArgs {
   type: SubagentType;
   prompt: string;
   options: SpawnOptions;
+  /** Started again from its saved spawn, so the type and checkout it names may be gone by now. */
+  restored?: boolean;
 }
 
 /** What a Workflow run's record is made of: the frozen run, and the call that made it. */
@@ -202,6 +213,9 @@ export class AgentManager {
   private defaultConcurrency: number;
 
   private queue: { id: string; modelKey: string; args: SpawnArgs }[] = [];
+
+  /** Where the agents of a saved main session are kept; undefined when nothing is (ADR-0016). */
+  private persistence?: AgentPersistence;
 
   constructor(onComplete?: OnAgentComplete, concurrency?: ConcurrencyConfig, onStart?: OnAgentStart) {
     this.onComplete = onComplete;
@@ -319,6 +333,15 @@ export class AgentManager {
       execution: {
         abortController,
         modelKey: options.modelKey,
+        spawn: {
+          prompt,
+          model: options.model ? `${options.model.provider}/${options.model.id}` : undefined,
+          thinkingLevel: options.thinkingLevel,
+          maxTurns: options.maxTurns,
+          maxTokens: options.maxTokens,
+          graceTurns: options.graceTurns,
+          projectTrusted: options.projectTrusted,
+        },
         settled: false,
         settlementCount: 0,
       },
@@ -337,6 +360,7 @@ export class AgentManager {
       onTextDelta: options.onTextDelta,
     };
     this.agents.set(id, record);
+    this.persist(record);
 
     // Completion gate: every record carries one from birth, opened exactly once
     // at its terminal transition (settlement, queued stop, start failure,
@@ -364,6 +388,7 @@ export class AgentManager {
       this.detachParentBinding(record);
       this.openGate(id, "");
       this.agents.delete(id);
+      this.persistence?.remove(id);
       throw err;
     }
     return id;
@@ -381,7 +406,8 @@ export class AgentManager {
     }
   }
 
-  private launchAgent(record: AgentRecord, { pi, ctx, type, prompt, options }: SpawnArgs): Promise<RunResult> {
+  private launchAgent(record: AgentRecord, args: SpawnArgs): Promise<RunResult> {
+    const { pi, ctx, type, prompt, options } = args;
     const { id } = record;
     record.lifecycle.status = "running";
     record.lifecycle.startedAt = Date.now();
@@ -399,6 +425,7 @@ export class AgentManager {
       record.display.outputFile = record.execution.outputLog.path;
     }
 
+    this.persist(record);
     this.onStart?.(record);
 
     return runAgent(ctx, type, prompt, {
@@ -411,6 +438,10 @@ export class AgentManager {
       cwd: options.worktreePath,
       graceTurns: options.graceTurns,
       projectTrusted: options.projectTrusted,
+      restored: args.restored,
+      ...(this.persistence?.claim()
+        ? { saveTo: { dir: this.persistence.dir, parentSession: this.persistence.parentSession } }
+        : {}),
       signal: record.execution.abortController!.signal,
       onBackgroundPromotion: options.onBackgroundPromotion,
       ...this.runTrackingCallbacks(record, options, (turnCount) => {
@@ -432,6 +463,8 @@ export class AgentManager {
         if (record.execution.outputLog) {
           record.execution.outputLog.attach(session);
         }
+        record.execution.sessionFile = session.sessionManager?.getSessionFile();
+        this.persist(record);
         options.onSessionCreated?.(session);
       },
     });
@@ -512,11 +545,12 @@ export class AgentManager {
 
         // The record was removed while this run was in flight (cleared or
         // stopped mid-setup): nobody else will dispose the session it created.
-        if (!this.agents.has(record.id)) this.releaseSession(record);
+        if (!this.agents.has(record.id)) this.discardSession(record);
 
         // The run is over: whatever its bash calls left running goes with it.
-        this.reapStrayProcesses(record);
+        this.reapStrayProcesses(record.execution.session?.sessionId);
 
+        record.execution.continuationPrompt = undefined;
         this.tallyCompletion(record);
         this.drainQueue();
         // Detach before opening the gate so an abort racing settlement cannot
@@ -527,6 +561,7 @@ export class AgentManager {
         // The run chain is fully settled: a continuation may now re-reserve
         // the slot and prompt the session again.
         record.execution.settled = true;
+        this.persist(record);
       });
     this.inFlightRuns.add(settled);
   }
@@ -654,7 +689,10 @@ export class AgentManager {
         this.watchdog.recordText(record.id);
         forward?.onTextDelta?.(delta, fullText);
       },
-      onTurnEnd: writeTurnCount,
+      onTurnEnd: (turnCount) => {
+        writeTurnCount(turnCount);
+        this.persist(record);
+      },
     };
   }
 
@@ -678,6 +716,7 @@ export class AgentManager {
         this.detachParentBinding(record);
         this.openGate(record.id, "");
         started.add(entry.id);
+        this.persist(record);
         // Failed starts notify the UI but aren't tallied as completed agents
         this.notifyComplete(record);
       }
@@ -713,11 +752,13 @@ export class AgentManager {
       if (!record.execution.session) {
         if (!record.execution.pendingSteers) record.execution.pendingSteers = [];
         record.execution.pendingSteers.push(message);
+        this.persist(record);
         return true;
       }
 
       try {
         await record.execution.session.steer(message);
+        this.persist(record);
         return true;
       } catch {
         // steer failures are surfaced to the caller via the boolean return value
@@ -778,6 +819,7 @@ export class AgentManager {
     const record = this.agents.get(id);
     if (!record) return false;
     record.lifecycle.chatMode = enabled;
+    this.persist(record);
     return true;
   }
 
@@ -795,6 +837,7 @@ export class AgentManager {
     record.execution.settlementCount++;
     this.closeOutputLog(record);
     this.tallyCompletion(record);
+    this.persist(record);
     return true;
   }
 
@@ -816,18 +859,22 @@ export class AgentManager {
   /**
    * Continue a settled agent: re-reserve the concurrency slot, reset the
    * record to running, and prompt the session again once the settle-time
-   * reaping finishes. Returns false when the record cannot be continued
-   * (still settling, no session, streaming, or the model's concurrency slot
-   * is full).
+   * reaping finishes. A restored agent's session is opened from its saved
+   * conversation first. Returns false when the record cannot be continued
+   * (still settling, no conversation, streaming, or the model's concurrency
+   * slot is full). Without a source the interrupted run carries on as it was:
+   * who resumed the agent before stays recorded.
    */
-  private continueSettledAgent(record: AgentRecord, message: string, source: ResumeInitiator): boolean {
+  private continueSettledAgent(record: AgentRecord, message: string, source?: ResumeInitiator): boolean {
     // settled flips to true only after the previous run chain's .finally, so
     // a continuation cannot race the settlement cleanup (slot release, gate).
     if (!record.execution.settled) return false;
-    const session = record.execution.session;
-    if (!session) return false;
+    const live = record.execution.session;
+    if (!live && !hasSavedConversation(record)) {
+      return record.lifecycle.status === "interrupted" && this.restartInterrupted(record, message, source);
+    }
     // Defensive: a streaming session is mid-response and cannot be prompted.
-    if (session.isStreaming) return false;
+    if (live?.isStreaming) return false;
 
     // Re-reserve the concurrency slot (reject when full, don't queue). Skip
     // entirely when the spawn had no model key — the record never held a slot.
@@ -840,27 +887,15 @@ export class AgentManager {
       concurrencySlot.running++;
     }
 
-    const fromAwaiting = record.lifecycle.status === "awaiting_input";
-
-    // Reset the record to running; stats (usage, toolUses, turnCount) carry over.
-    const abortController = new AbortController();
-    record.execution.abortController = abortController;
-    record.execution.settled = false;
+    const abortController = this.resetForRun(record, source);
     record.lifecycle.status = "running";
-    record.lifecycle.startedAt = Date.now();
-    record.lifecycle.completedAt = undefined;
-    // A resumed stopped agent must not keep reporting who stopped it.
-    record.lifecycle.stoppedBy = undefined;
-    record.lifecycle.stopDetail = undefined;
-    record.lifecycle.resumedBy = source;
-    record.lifecycle.resumedFromAwaiting = fromAwaiting;
-    record.result = undefined;
-    record.error = undefined;
     // The earlier run's output file was closed with a DONE line; keep appending to it.
-    this.resumeOutputLog(record, message, session);
+    if (live) this.resumeOutputLog(record, message, live);
     // A stale idle clock from the first run would kill the continuation
     // immediately — restart the watchdog before the new turn begins.
     this.watchdog.start(record.id);
+    record.execution.continuationPrompt = message || undefined;
+    this.persist(record);
 
     const previousTurns = record.stats.turnCount ?? 0;
     const runOptions = {
@@ -874,23 +909,216 @@ export class AgentManager {
     const promise = (async () => {
       // A continuation's bash processes share the session id, so the previous run's
       // settle-time reaping must finish before the next prompt starts.
-      const pendingReap = this.pendingReaps.get(session.sessionId);
+      const pendingReap = this.pendingReaps.get(live?.sessionId ?? record.id);
       if (pendingReap) await pendingReap;
+      const session = live ?? (await this.openSavedSession(record, abortController.signal));
       if (record.execution.session !== session) {
         throw new Error("agent session was released before the continuation started");
       }
-      return continueAgentSession(session, message, runOptions);
+      const prompt = this.continuationPrompt(record, session, message);
+      if (!live) this.resumeOutputLog(record, prompt, session);
+      return continueAgentSession(session, prompt, runOptions);
     })();
     this.attachSettlementChain(record, promise, concurrencySlot);
+    this.notifyResume(record, source);
+    // The run proceeds asynchronously; the caller only learns the wiring
+    // succeeded. The parent abort binding is deliberately NOT re-attached —
+    // the parent turn that spawned the agent is over.
+    return true;
+  }
+
+  /** Reset a settled record for its next run; stats (usage, toolUses, turnCount) carry over. */
+  private resetForRun(record: AgentRecord, source?: ResumeInitiator): AbortController {
+    const from = record.lifecycle.status;
+    const abortController = new AbortController();
+    record.execution.abortController = abortController;
+    record.execution.settled = false;
+    record.lifecycle.startedAt = Date.now();
+    record.lifecycle.completedAt = undefined;
+    // A resumed stopped agent must not keep reporting who stopped it.
+    record.lifecycle.stoppedBy = undefined;
+    record.lifecycle.stopDetail = undefined;
+    if (source) {
+      record.lifecycle.resumedBy = source;
+      record.lifecycle.resumedFromAwaiting = from === "awaiting_input";
+      record.lifecycle.resumedFromInterrupted = from === "interrupted";
+    }
+    record.result = undefined;
+    record.error = undefined;
+    return abortController;
+  }
+
+  private notifyResume(record: AgentRecord, source?: ResumeInitiator): void {
     try {
       this.onResume?.(record, source);
     } catch {
       /* ignore */
     }
-    // The run proceeds asynchronously; the caller only learns the wiring
-    // succeeded. The parent abort binding is deliberately NOT re-attached —
-    // the parent turn that spawned the agent is over.
+  }
+
+  /** What a continuation is prompted with: the message, and first whatever an interruption left unsaid. */
+  private continuationPrompt(record: AgentRecord, session: AgentSession, message: string): string {
+    const { interrupted, pendingSteers } = record.execution;
+    record.execution.pendingSteers = undefined;
+    if (!interrupted && !pendingSteers?.length) return message;
+    record.execution.interrupted = false;
+    const parts = [...undeliveredMessages(session, pendingSteers ?? []), ...(message ? [message] : [])];
+    const prompt = interrupted ? interruptedResumePrompt(parts) : parts.join("\n\n");
+    record.execution.continuationPrompt = prompt;
+    return prompt;
+  }
+
+  /** Rebuild the session of a restored agent around its saved conversation. */
+  private async openSavedSession(record: AgentRecord, signal: AbortSignal): Promise<AgentSession> {
+    const spawn = record.execution.spawn;
+    const session = await reopenAgentSession(getSessionCtx(), record.display.type, {
+      pi: getPiInstance(),
+      agentId: record.id,
+      sessionFile: record.execution.sessionFile!,
+      cwd: record.display.worktreePath,
+      projectTrusted: spawn?.projectTrusted,
+      maxTokens: spawn?.maxTokens,
+      signal,
+    });
+    record.execution.session = session;
+    const watchers = record.execution.onSessionOpened;
+    record.execution.onSessionOpened = undefined;
+    for (const watch of watchers ?? []) watch(session);
+    return session;
+  }
+
+  /**
+   * Start an agent that was interrupted before its conversation began: there is only its task, so it is
+   * run from the start, through the queue when its model has no free slot.
+   */
+  private restartInterrupted(record: AgentRecord, message: string, source?: ResumeInitiator): boolean {
+    const spawn = record.execution.spawn;
+    if (!spawn) return false;
+    const ctx = getSessionCtx();
+    const model = findModelInRegistry(spawn.model, ctx.modelRegistry, undefined);
+    if (spawn.model && !model) return false;
+    if (message) record.execution.pendingSteers = [...(record.execution.pendingSteers ?? []), message];
+    this.resetForRun(record, source);
+    record.execution.interrupted = false;
+    const { modelKey, liveViewCallbacks } = record.execution;
+    const args: SpawnArgs = {
+      pi: getPiInstance(),
+      ctx,
+      type: record.display.type,
+      prompt: spawn.prompt,
+      restored: true,
+      options: {
+        ...spawn,
+        ...liveViewCallbacks,
+        model,
+        modelKey,
+        description: record.display.description,
+        worktreePath: record.display.worktreePath,
+      },
+    };
+    const slot = modelKey ? this.getSlot(modelKey) : undefined;
+    if (modelKey && slot && slot.running >= slot.limit) {
+      record.lifecycle.status = "queued";
+      this.queue.push({ id: record.id, modelKey, args });
+      this.persist(record);
+    } else {
+      this.startAgent(record, args, slot);
+    }
+    this.notifyResume(record, source);
     return true;
+  }
+
+  /** Keep this session's agents on disk from now on (ADR-0016). */
+  setPersistence(persistence: AgentPersistence): void {
+    this.persistence = persistence;
+  }
+
+  /** Whether the agents outlive this process, for the notice shown when it ends. */
+  savesAgents(): boolean {
+    return this.persistence?.claim() ?? false;
+  }
+
+  /** Write the record's current state; a no-op for a Workflow run, a removed record and an unsaved session. */
+  persist(record: AgentRecord): void {
+    const { execution, stats } = record;
+    if (!this.persistence || !execution.spawn || this.agents.get(record.id) !== record) return;
+    const { session, continuationPrompt, pendingSteers = [] } = execution;
+    this.persistence.save({
+      id: record.id,
+      sessionFile: execution.sessionFile,
+      spawn: execution.spawn,
+      lifecycle: record.lifecycle,
+      display: record.display,
+      stats: session ? { ...stats, contextPercent: getSessionContextPercent(session) } : stats,
+      result: record.result,
+      error: record.error,
+      modelKey: execution.modelKey,
+      settlementCount: execution.settlementCount,
+      talliedCost: execution.talliedCost,
+      counted: execution.counted,
+      reportedToParent: execution.reportedToParent,
+      pendingMessages: [
+        ...(continuationPrompt ? [continuationPrompt] : []),
+        ...pendingSteers,
+        ...(session?.getSteeringMessages?.() ?? []),
+      ],
+    });
+  }
+
+  /**
+   * Bring back the agents an earlier process, or this one before a reload, left behind (ADR-0016).
+   * They keep their ids and hold no session until they are prompted again. One that was running or
+   * queued comes back `interrupted`; nothing runs until `resumeInterrupted`.
+   */
+  restore(agents: SavedAgent[]): AgentRecord[] {
+    const restored: AgentRecord[] = [];
+    for (const saved of agents) {
+      if (this.agents.has(saved.id)) continue;
+      const wasActive = saved.lifecycle.status === "running" || saved.lifecycle.status === "queued";
+      const status = wasActive ? "interrupted" : saved.lifecycle.status;
+      const interrupted = status === "interrupted";
+      const record: AgentRecord = {
+        id: saved.id,
+        result: saved.result,
+        error: saved.error,
+        lifecycle: { ...saved.lifecycle, status, completedAt: saved.lifecycle.completedAt ?? saved.savedAt },
+        display: saved.display,
+        execution: {
+          spawn: saved.spawn,
+          modelKey: saved.modelKey,
+          sessionFile:
+            saved.sessionFile && this.persistence ? join(this.persistence.dir, saved.sessionFile) : undefined,
+          interrupted,
+          // Messages of an agent that settled were all delivered before it did.
+          pendingSteers: interrupted && saved.pendingMessages?.length ? saved.pendingMessages : undefined,
+          settled: true,
+          // A stop is saved before its run settles, so a crash in between can leave the settlement uncounted.
+          settlementCount: interrupted ? saved.settlementCount : Math.max(1, saved.settlementCount),
+          talliedCost: saved.talliedCost,
+          counted: saved.counted,
+          reportedToParent: wasActive ? false : saved.reportedToParent,
+        },
+        stats: saved.stats,
+      };
+      this.agents.set(record.id, record);
+      this.totalAgentCost += saved.talliedCost ?? 0;
+      if (saved.counted) this.totalAgentCount++;
+      // A crashed pi stopped nothing: whatever the agent's bash calls started may still be running.
+      if (wasActive) this.reapStrayProcesses(record.id);
+      this.persist(record);
+      restored.push(record);
+    }
+    return restored;
+  }
+
+  /**
+   * Let an interrupted agent carry on where it was cut off. Returns false when it is not interrupted or
+   * cannot run now (its model's concurrency slot is full, or its model is gone); it then stays paused.
+   */
+  resumeInterrupted(id: string): boolean {
+    const record = this.agents.get(id);
+    if (record?.lifecycle.status !== "interrupted") return false;
+    return this.continueSettledAgent(record, "");
   }
 
   /** Re-open the record's output file for a continuation; no-op when the agent never had one. */
@@ -1028,7 +1256,7 @@ export class AgentManager {
     return this.stopAgent(record, stoppedBy, stopDetail);
   }
 
-  /** Abort the session or remove the agent from the queue. Returns false if not running/queued/awaiting input. */
+  /** Abort the session or remove the agent from the queue. Returns false if not running, queued or parked. */
   private stopAgent(record: AgentRecord, stoppedBy?: StopInitiator, stopDetail?: WatchdogStopDetail): boolean {
     if (record.workflow) {
       // A remote run is never stopped by an assignment: the endpoint answers, and its answer (or
@@ -1038,10 +1266,12 @@ export class AgentManager {
       return true;
     }
     const wasQueued = record.lifecycle.status === "queued";
-    const wasAwaiting = record.lifecycle.status === "awaiting_input";
+    const wasParked = isParkedRecord(record);
+    // An interrupted run ends here; one awaiting input settled when it was parked.
+    if (record.lifecycle.status === "interrupted") record.execution.settlementCount++;
     if (wasQueued) {
       this.queue = this.queue.filter((q) => q.id !== record.id);
-    } else if (wasAwaiting) {
+    } else if (wasParked) {
       // Parked: its run already settled, so there is nothing to abort and no settlement to come.
     } else if (record.lifecycle.status !== "running") {
       return false;
@@ -1053,7 +1283,7 @@ export class AgentManager {
     record.lifecycle.stopDetail = stopDetail;
     record.lifecycle.completedAt = Date.now();
     this.detachParentBinding(record);
-    if (wasAwaiting) {
+    if (wasParked) {
       // No run is left to settle, so the stop itself finishes the agent: count it and tell the observers.
       this.tallyCompletion(record);
     } else if (!record.lifecycle.started) {
@@ -1063,11 +1293,12 @@ export class AgentManager {
       this.openGate(record.id, "");
       this.notifyComplete(record);
     }
+    this.persist(record);
     return true;
   }
 
   private removeRecord(id: string, record: AgentRecord): void {
-    this.releaseSession(record);
+    this.discardSession(record);
     this.detachParentBinding(record);
     // A stopped record's run can still be settling (stopAgent flips status
     // synchronously; the gate opens in .finally) — resolve so the coordinator's
@@ -1076,11 +1307,9 @@ export class AgentManager {
     this.agents.delete(id);
   }
 
-  /** Stop the processes left behind by the record's session and expose the reap to continuations. */
-  private reapStrayProcesses(record: AgentRecord): void {
-    const session = record.execution.session;
-    if (!session) return;
-    const sessionId = session.sessionId;
+  /** Stop the processes a session left behind and expose the reap to continuations. */
+  private reapStrayProcesses(sessionId: string | undefined): void {
+    if (!sessionId) return;
     const done = reapSessionProcesses(sessionId);
     this.pendingReaps.set(sessionId, done);
     this.trackPending(done, () => {
@@ -1093,11 +1322,23 @@ export class AgentManager {
    * reference. A settled run already reaped on settlement; an active or
    * vanished run reaps during teardown.
    */
-  private releaseSession(record: AgentRecord): void {
+  private releaseSession(record: AgentRecord): Promise<void> {
     const session = record.execution.session;
-    if (!session) return;
+    if (!session) return Promise.resolve();
     record.execution.session = undefined;
-    this.trackPending(disposeChildSession(session, { reap: !record.execution.settled }));
+    const released = disposeChildSession(session, { reap: !record.execution.settled });
+    this.trackPending(released);
+    return released;
+  }
+
+  /** Release the session of a removed record for good: its saved state and conversation go with it. */
+  private discardSession(record: AgentRecord): void {
+    const released = this.releaseSession(record);
+    const persistence = this.persistence;
+    if (!persistence) return;
+    persistence.remove(record.id);
+    // The teardown can still write to the conversation, which would bring its file back.
+    this.trackPending(released.then(() => persistence.remove(record.id)));
   }
 
   /**
@@ -1134,8 +1375,14 @@ export class AgentManager {
    * the rest: runs still in flight settle (their
    * vanished-record sessions are torn down and tracked), then every pending
    * teardown drains, so no session outlives this call.
+   *
+   * What the agents were doing is saved before any of that, and nothing after it is: to the next
+   * session start they were running, not aborted.
    */
   async dispose(): Promise<void> {
+    for (const record of this.agents.values()) this.persist(record);
+    const persistence = this.persistence;
+    this.persistence = undefined;
     clearInterval(this.watchdogInterval);
     this.queue = [];
     this.disposed = true;
@@ -1163,7 +1410,9 @@ export class AgentManager {
         record.lifecycle.completedAt = Date.now();
         this.openGate(record.id, "");
       }
-      this.releaseSession(record);
+      // A session still being set up is not there to abort yet; the signal keeps it from being prompted.
+      if (!record.execution.settled && !record.execution.session) record.execution.abortController?.abort();
+      void this.releaseSession(record);
       this.detachParentBinding(record);
     }
     // Running records' gates open when their runs settle after this synchronous
@@ -1176,5 +1425,6 @@ export class AgentManager {
     while (this.pendingDisposals.size > 0) {
       await Promise.allSettled(this.pendingDisposals);
     }
+    persistence?.release();
   }
 }

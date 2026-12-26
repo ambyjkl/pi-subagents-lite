@@ -15,6 +15,7 @@ const h = vi.hoisted(() => {
   const events: string[] = [];
   const manager = {
     listAgents: vi.fn((): unknown[] => []),
+    savesAgents: () => false,
     dispose: vi.fn(async () => {
       events.push("dispose");
     }),
@@ -68,15 +69,15 @@ describe("session liveness wiring", () => {
   it("reports the session on session_start and releases it before disposing on session_shutdown", async () => {
     const ctx = fakeCtx();
 
-    await listener(api, "session_start")(undefined, ctx);
+    await listener(api, "session_start")({ reason: "startup" }, ctx);
     expect(providers.has("session-1")).toBe(true);
 
-    await listener(api, "session_shutdown")(undefined, ctx);
+    await listener(api, "session_shutdown")({ reason: "startup" }, ctx);
     expect(h.events).toEqual(["release", "dispose"]);
   });
 
   it("reports activity from the live manager", async () => {
-    await listener(api, "session_start")(undefined, fakeCtx());
+    await listener(api, "session_start")({ reason: "startup" }, fakeCtx());
     const provider = providers.get("session-1");
     expect(provider).toBeDefined();
 
@@ -90,17 +91,22 @@ describe("session liveness wiring", () => {
     expect(provider!.isActive()).toBe(false);
   });
 
-  it("keeps the session for an agent awaiting the user's input, which lives only in memory", async () => {
-    await listener(api, "session_start")(undefined, fakeCtx());
+  it("keeps the session for an agent awaiting the user's input, but not for one that is interrupted", async () => {
+    await listener(api, "session_start")({ reason: "startup" }, fakeCtx());
     h.manager.listAgents.mockReturnValue([
       makeAgentRecord({ id: "11111111-2222-400", lifecycle: { status: "awaiting_input" } }),
     ]);
 
     expect(providers.get("session-1")!.isActive()).toBe(true);
+
+    h.manager.listAgents.mockReturnValue([
+      makeAgentRecord({ id: "11111111-2222-400", lifecycle: { status: "interrupted" } }),
+    ]);
+    expect(providers.get("session-1")!.isActive()).toBe(false);
   });
 
   it("scopes the activity check to the current session", async () => {
-    await listener(api, "session_start")(undefined, fakeCtx());
+    await listener(api, "session_start")({ reason: "startup" }, fakeCtx());
     const first = providers.get("session-1")!;
     h.manager.listAgents.mockReturnValue([
       makeAgentRecord({ id: "11111111-2222-400", lifecycle: { status: "running" } }),
@@ -111,7 +117,7 @@ describe("session liveness wiring", () => {
       ...fakeCtx(),
       sessionManager: { ...defaultSessionManager(), getSessionId: () => "session-2" },
     });
-    await listener(api, "session_start")(undefined, secondCtx);
+    await listener(api, "session_start")({ reason: "startup" }, secondCtx);
 
     expect(providers.get("session-2")!.isActive()).toBe(true);
     expect(first.isActive()).toBe(false);
@@ -122,7 +128,7 @@ describe("session liveness wiring", () => {
       throw new Error("config failed");
     });
 
-    await expect(listener(api, "session_start")(undefined, fakeCtx())).rejects.toThrow("config failed");
+    await expect(listener(api, "session_start")({ reason: "startup" }, fakeCtx())).rejects.toThrow("config failed");
 
     expect(providers.has("session-1")).toBe(true);
   });

@@ -125,6 +125,20 @@ export interface SpawnConfig extends RunTunables {
   invocation?: AgentInvocation;
 }
 
+/**
+ * What an agent was spawned with, in the form that survives on disk (`model` is `provider/id`): enough to
+ * start it again, or to rebuild the session of its saved conversation (ADR-0016).
+ */
+export interface SpawnParams {
+  prompt: string;
+  model?: string;
+  thinkingLevel?: ThinkingLevel;
+  maxTurns?: number;
+  maxTokens?: number;
+  graceTurns?: number;
+  projectTrusted?: boolean;
+}
+
 /** How many characters of agent ID to show in display. */
 export const SHORT_ID_LENGTH = 8;
 
@@ -141,6 +155,8 @@ export type AgentStatus =
   | "queued"
   | "running"
   | "awaiting_input"
+  /** pi went away while the agent was running or queued (ADR-0016). Paused: it runs again only when resumed. */
+  | "interrupted"
   | "completed"
   | "turn_limited"
   | "aborted"
@@ -160,9 +176,14 @@ export function isActiveRecord(record: AgentRecord): boolean {
   return record.lifecycle.status === "running" || record.lifecycle.status === "queued";
 }
 
-/** Not finished: running, queued, or parked as awaiting input. An agent awaiting input is alive and resumable. */
+/** Not running and not finished either: waiting for the user's input, or interrupted and waiting to be resumed. */
+export function isParkedRecord(record: AgentRecord): boolean {
+  return record.lifecycle.status === "awaiting_input" || record.lifecycle.status === "interrupted";
+}
+
+/** Not finished: running, queued, or parked. A parked agent is resumable, and its task is still open. */
 export function isLiveRecord(record: AgentRecord): boolean {
-  return isActiveRecord(record) || record.lifecycle.status === "awaiting_input";
+  return isActiveRecord(record) || isParkedRecord(record);
 }
 
 /**
@@ -206,6 +227,8 @@ export interface AgentLifecycle {
   chatMode?: boolean;
   /** The current run is the user answering an `awaiting_input` agent: no earlier "completed" report exists to supersede. */
   resumedFromAwaiting?: boolean;
+  /** The current run continues work pi interrupted (ADR-0016): like above, there is no "completed" report to supersede. */
+  resumedFromInterrupted?: boolean;
   /**
    * Whether the agent ever started running. Set false at spawn, flipped true
    * synchronously in startAgent before the run — distinguishes never-started
@@ -238,6 +261,24 @@ export interface AgentDisplayInfo {
  */
 export interface AgentExecutionState {
   session?: AgentSession;
+  /**
+   * The agent's conversation on disk. A restored agent has only this until it is prompted again: its
+   * session, with the extensions that come with one, is opened then and not at pi's start.
+   */
+  sessionFile?: string;
+  /** Called once a restored agent's session is open, for views that were showing `sessionFile`. */
+  onSessionOpened?: Set<(session: AgentSession) => void>;
+  /** What the agent was spawned with; absent on a Workflow run. */
+  spawn?: SpawnParams;
+  /** The conversation stops mid-work and the agent has not been told yet; its next prompt says so. */
+  interrupted?: boolean;
+  /**
+   * Whether the parent was told about the agent's latest settlement: by a delivered completion nudge,
+   * or by the inline result of a foreground Agent call. Cleared when the agent runs again.
+   */
+  reportedToParent?: boolean;
+  /** The message the current continuation was started with, kept until it settles so a restore cannot lose it. */
+  continuationPrompt?: string;
   abortController?: AbortController;
   /**
    * Completion gate, created at spawn, opened exactly once at the terminal

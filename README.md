@@ -57,6 +57,16 @@ Foreground agents keep the `Agent` tool call open until they finish and are stop
 
 Steer a running agent mid-task to redirect it: `Enter` in the conversation viewer, `Steer` in the `/agents` menu, or `MessageAgent` from the session agent. Your steer is passed to the agent with a one-line note that it comes from you. Press `c` in the conversation viewer (or use "Chat mode" in `/agents`) to talk with an agent: with chat mode on, its turn end parks it as **awaiting input** instead of completing it, and `s` then submits it to the main agent as finished. `Change model` and `Change thinking level` in the same menu switch a running (or awaiting-input) agent to another model or reasoning level from its next request; the level it had is kept, as far as the new model supports it. Settled agents (completed, turn-limited, aborted, stopped, or errored) can be continued from the conversation viewer, the `/agents` menu, or `MessageAgent`.
 
+### Reloads, restarts and crashes
+
+Subagents of a saved session outlive the pi process. Their conversations are stored next to the session file, in `<session>.subagents/`.
+
+- After `/reload`, agents that were running or queued resume by themselves.
+- After quitting or a crash, reopening the session brings them back as interrupted, and pi asks whether to resume them. If you decline, they stay paused in `/agents`, where you can resume, stop or clear them.
+- Finished agents come back as they were and can be viewed or messaged again.
+
+A resumed agent continues its own conversation and is told that it was cut off. A command that was running at that moment may have taken effect, so it can run twice. With `--no-session` nothing is stored and agents end with pi. Clearing an agent deletes its files; deleting a session in pi leaves its `.subagents` directory for you to remove.
+
 ### Permission gates and other Subagent-aware extensions
 
 Lite announces each Subagent session on pi's extension event bus when it is created, when its extensions bind, and when it is disposed. A gate installed alongside lite, for example `@gotgenes/pi-permission-system`, uses those announcements to escalate an `ask` decision made inside a Subagent to the parent session instead of failing closed inside the child. With no such extension installed nothing is observable, on a pi without the event bus the announcements are skipped, and if pi refuses one, which happens when the parent session is replaced, reloaded or disposed while the Subagent is still running, lite warns and names that Subagent. An announcement never fails a spawn or a teardown.
@@ -243,7 +253,7 @@ The watchdog notifies the main session on a kill so it can act accordingly.
 
 ### Output transcripts
 
-Output transcripts are disabled by default. Enable them globally via the `outputTranscript` config option or per-agent via the `output_transcript` frontmatter field. When enabled, the transcript streams to `/tmp/pi-agent-outputs/<agentId>.log` (append-only, `tail -f` friendly) and the widget shows a `tail -f` command for the file. The files persist across session reloads (`/reload`, extension reload), even though reload stops running agents.
+Output transcripts are disabled by default. Enable them globally via the `outputTranscript` config option or per-agent via the `output_transcript` frontmatter field. When enabled, the transcript streams to `/tmp/pi-agent-outputs/<agentId>.log` (append-only, `tail -f` friendly) and the widget shows a `tail -f` command for the file. The files persist across reloads and restarts.
 
 ## License
 

@@ -1357,3 +1357,42 @@ describe("changing the model or thinking level of a live agent", () => {
     expect(selectDialogInstances[0].items.map((o) => o.value)).toEqual(modelOptions);
   });
 });
+
+describe("interrupted agents (ADR-0016)", () => {
+  const interrupted = (id: string) =>
+    makeRecord({ id, lifecycle: { status: "interrupted", startedAt: 1000, completedAt: 2000, started: true } });
+
+  beforeEach(() => {
+    selectListCalls = [];
+    vi.clearAllMocks();
+    mockModules.mockManager.listAgents.mockReset().mockReturnValue([]);
+    mockModules.mockManager.resumeInterrupted.mockReset().mockReturnValue(true);
+  });
+
+  it("can be resumed, stopped or cleared one at a time", () => {
+    const list = buildAgentActionsList(
+      createMockCtx(),
+      interrupted("agent-i"),
+      defaultTheme,
+      () => {},
+      () => {},
+      () => {},
+    );
+    const { items } = selectListView(list);
+    expect(items.map((i) => i.value)).toEqual(expect.arrayContaining(["resume", "stop", "clear"]));
+
+    selectListCalls.at(-1)!.onSelect!(items.find((i) => i.value === "resume")!);
+    expect(mockModules.mockManager.resumeInterrupted).toHaveBeenCalledWith("agent-i");
+  });
+
+  it("can all be resumed at once, and only they are", async () => {
+    const done = makeRecord({ id: "agent-d", lifecycle: { status: "completed", startedAt: 1, completedAt: 2 } });
+    mockModules.mockManager.listAgents.mockReturnValue([interrupted("agent-1"), done, interrupted("agent-2")]);
+    await showRunningAgentsMenu(createMockCtx());
+    const [list] = selectListCalls;
+
+    list.onSelect!(list.items.find((i) => i.value === "__resume-all")!);
+
+    expect(mockModules.mockManager.resumeInterrupted.mock.calls).toEqual([["agent-1"], ["agent-2"]]);
+  });
+});

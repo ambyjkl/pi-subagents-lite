@@ -18,7 +18,13 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { getAgentConfig, getConfig, resolveSessionToolOptions, resolveVisibleTools } from "./agent-types.ts";
+import {
+  getAgentConfig,
+  getConfig,
+  resolveSessionToolOptions,
+  resolveTypeOrDiscover,
+  resolveVisibleTools,
+} from "./agent-types.ts";
 import { extractText } from "../prompt/context.ts";
 import { resolveThinkingLevel } from "../models/thinking-resolution.ts";
 import type { AgentUsage } from "./usage.ts";
@@ -118,6 +124,15 @@ interface RunOptions extends RunTunables, RunCallbacks {
   projectTrusted?: boolean;
   /** Parent abort signal — when aborted, the subagent is also stopped. */
   signal?: AbortSignal;
+  /** Keep the conversation on disk in this directory, as a child of the parent's session file; absent = in memory. */
+  saveTo?: { dir: string; parentSession: string };
+  /** Reopen this saved conversation instead of beginning one. It brings its own model and thinking level. */
+  sessionFile?: string;
+  /**
+   * The agent was spawned by an earlier process or before a reload (ADR-0016), so nobody has just
+   * checked that its checkout and its type still exist.
+   */
+  restored?: boolean;
 }
 
 export interface RunResult {
@@ -565,9 +580,33 @@ interface SessionSetup {
   settingsManager: SettingsManager;
 }
 
+function openSessionManager({ options, cwd }: SessionSetup): SessionManager {
+  if (options.sessionFile) return SessionManager.open(options.sessionFile, undefined, cwd);
+  // The agent id doubles as the session id, so the PI_SESSION_ID of the agent's bash calls names the agent.
+  const identity = options.agentId ? { id: options.agentId } : undefined;
+  if (!options.saveTo) return SessionManager.inMemory(cwd, identity);
+  return SessionManager.create(cwd, options.saveTo.dir, { ...identity, parentSession: options.saveTo.parentSession });
+}
+
+/**
+ * The model a saved conversation was last set to. Falling back to another one would run the agent on
+ * a model nobody chose, so one that is gone fails the run and leaves the agent resumable.
+ */
+function savedSessionModel(sessionManager: SessionManager, ctx: ExtensionContext): RunOptions["model"] {
+  // The selection, not what answered last: a virtual model's responses name the model it routed to.
+  const selected = [...sessionManager.getBranch()].reverse().find((entry) => entry.type === "model_change");
+  if (!selected) return undefined;
+  const model = ctx.modelRegistry.find(selected.provider, selected.modelId);
+  if (!model) throw new Error(`its model ${selected.provider}/${selected.modelId} is not available any more`);
+  return model;
+}
+
 async function initSession(setup: SessionSetup): Promise<AgentSession> {
   const { ctx, options, agentConfig, cwd, loader, extToolMap, settingsManager } = setup;
-  const model = options.model ?? findModelInRegistry(agentConfig?.model, ctx.modelRegistry, ctx.model);
+  const sessionManager = openSessionManager(setup);
+  const model =
+    (options.sessionFile ? savedSessionModel(sessionManager, ctx) : options.model) ??
+    findModelInRegistry(agentConfig?.model, ctx.modelRegistry, ctx.model);
   // Per-model comes from the same trust-gated instance the session is created
   // with, so the project-trust gate applies to the read identically. When
   // every source is unset nothing is passed and pi's own fallback applies
@@ -584,8 +623,7 @@ async function initSession(setup: SessionSetup): Promise<AgentSession> {
   const sessionOpts: Parameters<typeof createAgentSession>[0] = {
     cwd,
     agentDir,
-    // The agent id doubles as the session id, so the PI_SESSION_ID of the agent's bash calls names the agent.
-    sessionManager: SessionManager.inMemory(cwd, options.agentId ? { id: options.agentId } : undefined),
+    sessionManager,
     settingsManager,
     model,
     // Explicit frontmatter gates the registry; a silent config delegates to pi
@@ -598,7 +636,8 @@ async function initSession(setup: SessionSetup): Promise<AgentSession> {
     }),
     resourceLoader: loader,
   };
-  if (thinkingLevel) sessionOpts.thinkingLevel = thinkingLevel;
+  // A reopened conversation holds its level already, and pi restores it.
+  if (thinkingLevel && !options.sessionFile) sessionOpts.thinkingLevel = thinkingLevel;
   const result = await createAgentSession(sessionOpts);
   const session = result.session;
   patchRetryClassifier(session);
@@ -637,7 +676,8 @@ async function createAndConfigureSession(setup: SessionSetup, notify: (msg: stri
   const session = await initSession(setup);
   const { agentConfig, ctx, options, type, extToolMap } = setup;
   const baseName = agentConfig?.name ?? type;
-  session.setSessionName(options.agentId ? `${baseName}#${options.agentId.slice(0, SHORT_ID_LENGTH)}` : baseName);
+  const sessionName = options.agentId ? `${baseName}#${options.agentId.slice(0, SHORT_ID_LENGTH)}` : baseName;
+  if (session.sessionName !== sessionName) session.setSessionName(sessionName);
   try {
     announceChildSessionCreated(session, options.pi.events, ctx.sessionManager.getSessionId());
     await session.bindExtensions({
@@ -762,6 +802,30 @@ export async function continueAgentSession(
   return runSessionPrompt(session, prompt, options);
 }
 
+/**
+ * Open the saved conversation of an agent as a session that can be prompted, set up like its first run.
+ * Throws when what the agent needs is gone: its checkout, its type or its model.
+ */
+export async function reopenAgentSession(
+  ctx: ExtensionContext,
+  type: SubagentType,
+  options: RunOptions & { sessionFile: string },
+): Promise<AgentSession> {
+  const { session, warnings } = await createChildSession(ctx, type, { ...options, restored: true });
+  // Nothing waits on a tool result here, so there is nothing to split by saying it now.
+  flushWarnings(ctx, warnings);
+  return session;
+}
+
+/** A restored agent was validated when it was spawned; what it depends on may be gone since. */
+async function assertStillRunnable(type: SubagentType, cwd: string, options: RunOptions): Promise<void> {
+  if (!fs.existsSync(cwd)) throw new Error(`its working directory ${cwd} does not exist any more`);
+  // Types found in another checkout are discovered when an agent is spawned there, not at session start.
+  const agentsDir = options.cwd && options.projectTrusted !== false ? path.join(cwd, ".pi", "agents") : undefined;
+  const resolution = await resolveTypeOrDiscover(type, agentsDir);
+  if (resolution.kind !== "resolved") throw new Error(`its agent type "${type}" is not available any more`);
+}
+
 // ── main entry ─────────────────────────────────────────────────────
 
 export async function runAgent(
@@ -825,6 +889,7 @@ export async function createChildSession(
     },
     async () => {
       const effectiveCwd = options.cwd ?? ctx.cwd;
+      if (options.restored) await assertStillRunnable(type, effectiveCwd, options);
 
       // One SettingsManager for the whole spawn: its trust state gates both the
       // resource loader (project extensions/skills/prompts/themes/system prompt

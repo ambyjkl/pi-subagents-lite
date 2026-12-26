@@ -22,7 +22,7 @@ import type { AgentRecord } from "../../src/types.js";
 describe("AgentManager — direct user steering", () => {
   let manager: AgentManager;
   let onComplete: Mock<OnAgentComplete>;
-  let onResume: Mock<(record: AgentRecord, by: "user" | "agent") => void>;
+  let onResume: Mock<(record: AgentRecord, by?: "user" | "agent") => void>;
 
   beforeEach(() => {
     mockModules.resetUuidCounter();
@@ -33,7 +33,7 @@ describe("AgentManager — direct user steering", () => {
     mockStoreState.idleTimeoutMinutes = 0;
     mockStoreState.outputTranscript = true;
     onComplete = vi.fn<OnAgentComplete>();
-    onResume = vi.fn<(record: AgentRecord, by: "user" | "agent") => void>();
+    onResume = vi.fn<(record: AgentRecord, by?: "user" | "agent") => void>();
     manager = new AgentManager(onComplete);
     manager.setOnResume(onResume);
   });

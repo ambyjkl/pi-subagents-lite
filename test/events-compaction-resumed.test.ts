@@ -127,6 +127,6 @@ describe("session_compact with a user-resumed subagent", () => {
 
     await shutdown({}, ctx);
 
-    expect(ctx.ui.notify).toHaveBeenCalledWith("1 agent(s) killed by reload", "warning");
+    expect(ctx.ui.notify).toHaveBeenCalledWith("1 agent(s) killed: this session is not saved", "warning");
   });
 });

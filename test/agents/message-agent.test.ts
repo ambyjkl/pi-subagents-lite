@@ -5,6 +5,7 @@
  * itself is the manager's steer/continue seam; it is faked at that port.
  */
 
+import { fileURLToPath } from "node:url";
 import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
 import { makeAgentRecord, shellMock } from "../fixtures.js";
 import { asAgentSession, asExtensionContext } from "../pi-boundaries.js";
@@ -94,6 +95,24 @@ describe("executeMessageAgentTool", () => {
 
     expect(mockSteer).toHaveBeenCalledWith(ID, expect.stringContaining(MESSAGE));
     expect(result.content[0].text).toContain("continued");
+  });
+
+  it("continues an interrupted agent, whose session is not open and which may never have begun", async () => {
+    mockMatchAgents.mockReturnValue([target({ status: "interrupted", session: false })]);
+
+    const result = await message();
+
+    expect(mockSteer).toHaveBeenCalledWith(ID, expect.stringContaining(MESSAGE));
+    expect(result.content[0].text).toContain("continued");
+  });
+
+  it("continues a settled agent that is only saved, before its session is opened", async () => {
+    const saved = target({ status: "completed", session: false });
+    saved.execution.sessionFile = fileURLToPath(import.meta.url);
+    mockMatchAgents.mockReturnValue([saved]);
+
+    expect((await message()).content[0].text).toContain("continued");
+    expect(mockSteer).toHaveBeenCalled();
   });
 
   it("accepts a message for a running agent whose session does not exist yet", async () => {

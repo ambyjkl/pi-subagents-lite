@@ -52,6 +52,7 @@ const hoisted = vi.hoisted(() => {
     setModel: vi.fn<AgentManager["setModel"]>(async () => undefined),
     setThinkingLevel: vi.fn<AgentManager["setThinkingLevel"]>(() => ({ level: "high" })),
     submit: vi.fn(),
+    resumeInterrupted: vi.fn<AgentManager["resumeInterrupted"]>(() => true),
     spawn: vi.fn<AgentManager["spawn"]>(() => "agent-id-123"),
     clear: vi.fn(),
   };

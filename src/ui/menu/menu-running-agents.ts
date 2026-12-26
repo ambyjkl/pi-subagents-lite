@@ -31,11 +31,13 @@ import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import {
   isActiveRecord,
   isLiveRecord,
+  isParkedRecord,
   SHORT_ID_LENGTH,
   statusLabel,
   type AgentRecord,
   type ThinkingLevel,
 } from "../../types.ts";
+import { hasConversation } from "../../agents/conversation.ts";
 import { parseModelKey } from "../../utils.ts";
 import { SearchableSelectDialog } from "../searchable-select.ts";
 import { openRecordDetails } from "../record-details.ts";
@@ -51,14 +53,10 @@ import {
 } from "./helpers.ts";
 import { overlayViewportRows } from "../overlay.ts";
 import { getManager, getStore } from "../../shell.ts";
+import { resumeInterruptedAgents } from "../../agents/restore-agents.ts";
 import type { Theme } from "../types.ts";
 
 /** The frozen text a record ends with, in a scrolling overlay of its own. */
-/** Parked for the user's reply (ADR-0015): alive and resumable, but not running and not finished. */
-function isAwaiting(record: AgentRecord): boolean {
-  return record.lifecycle.status === "awaiting_input";
-}
-
 async function showTextViewer(
   ctx: ExtensionCommandContext,
   record: AgentRecord,
@@ -262,8 +260,11 @@ export function buildAgentActionsList(
   const items: SelectItem[] = [];
   const shortId = record.id.slice(0, SHORT_ID_LENGTH);
   const active = isActiveRecord(record);
-  const awaiting = isAwaiting(record);
+  const awaiting = record.lifecycle.status === "awaiting_input";
+  const interrupted = record.lifecycle.status === "interrupted";
+  const parked = isParkedRecord(record);
   const hasSession = !!record.execution.session;
+  const canView = hasConversation(record);
   const hasResult = !!record.result && record.result.length > 0;
   const hasError = !!record.error && record.error.length > 0;
 
@@ -271,10 +272,10 @@ export function buildAgentActionsList(
     // A run has no conversation to show, but it has what this client watched: its entries, one per row.
     items.push({ value: "view-details", label: "View details" });
   }
-  if (record.lifecycle.status === "running" && hasSession) {
+  if (record.lifecycle.status === "running" && canView) {
     items.push({ value: "view-snapshot", label: "View snapshot" });
   }
-  if (hasSession && !active) {
+  if (canView && !active) {
     items.push({ value: "view-conversation", label: "View conversation" });
   }
   if (hasResult) {
@@ -283,12 +284,14 @@ export function buildAgentActionsList(
   if (hasError) {
     items.push({ value: "view-error", label: "View error" });
   }
-  if (active || awaiting) {
+  if (interrupted) items.push({ value: "resume", label: "Resume" });
+  if (active || parked) {
     // US-29: a workflow run has no session to steer or chat with — it takes input when it is created
     // and nothing after. Stopping it is offered because the endpoint does answer a stop.
     if (!record.workflow) {
-      // An agent awaiting input is continued, not steered: the message resumes it.
-      items.push({ value: "steer", label: awaiting ? "Continue" : "Steer" });
+      // A parked agent is continued, not steered: the message resumes it.
+      const continueLabel = interrupted ? "Resume with a message" : "Continue";
+      items.push({ value: "steer", label: parked ? continueLabel : "Steer" });
       // Takes effect with the agent's next request; a request already running finishes as it started.
       if (hasSession) items.push({ value: "model", label: `Change model: ${modelLabel(record)}` });
       // The levels on offer are the model's: no model, no list.
@@ -299,9 +302,9 @@ export function buildAgentActionsList(
       if (awaiting && record.lifecycle.chatMode) items.push({ value: "submit", label: "Submit to the main agent" });
     }
     items.push({ value: "stop", label: "Stop" });
-  } else {
-    items.push({ value: "clear", label: "Clear" });
   }
+  // Clearing an interrupted agent drops it for good, which is how the user declines to resume it.
+  if (!active && !awaiting) items.push({ value: "clear", label: "Clear" });
 
   if (items.length === 0) {
     ctx.ui.notify(`Agent ${shortId} — no actions available`, "info");
@@ -337,6 +340,13 @@ export function buildAgentActionsList(
       };
       input.onEscape = () => setActive(list);
       setActive(input);
+    } else if (item.value === "resume") {
+      const resumed = getManager()?.resumeInterrupted(record.id);
+      ctx.ui.notify(
+        resumed ? `Resumed ${shortId}` : `Could not resume ${shortId}: its model is gone or has no free slot`,
+        resumed ? "info" : "error",
+      );
+      onClose();
     } else if (item.value === "model") {
       setActive(buildModelPicker(ctx, record, theme, modelOptions, () => setActive(list), done));
     } else if (item.value === "thinking") {
@@ -377,6 +387,7 @@ export async function showRunningAgentsMenu(
   const running = agents.filter(isActiveRecord);
   const finished = agents.filter((r) => !isLiveRecord(r));
   const completed = agents.filter((r) => r.lifecycle.status === "completed");
+  const interrupted = agents.filter((r) => r.lifecycle.status === "interrupted");
 
   await ctx.ui.custom((_tui, theme, _kb, done) => {
     const buildAgentItems = (): SelectItem[] => {
@@ -386,7 +397,7 @@ export async function showRunningAgentsMenu(
       const items: SelectItem[] = agents.map((record) => {
         // Finished runs freeze at completion; the now fallback is defensive only
         // (completedAt is stamped on every terminal path and cleared on continue).
-        // An agent awaiting input stopped working when its turn ended: its clock is frozen too.
+        // A parked agent stopped working when its turn ended or pi went away: its clock is frozen too.
         const active = isActiveRecord(record);
         const end = active ? now : (record.lifecycle.completedAt ?? now);
         const duration = formatMs(end - record.lifecycle.startedAt);
@@ -400,9 +411,11 @@ export async function showRunningAgentsMenu(
                 ? "\u23F3"
                 : record.lifecycle.status === "awaiting_input"
                   ? "\u25D0"
-                  : record.lifecycle.status === "error"
-                    ? "\u2717"
-                    : "\u2022";
+                  : record.lifecycle.status === "interrupted"
+                    ? "\u25EB"
+                    : record.lifecycle.status === "error"
+                      ? "\u2717"
+                      : "\u2022";
         const headline = record.display.description ? record.display.description : "";
         const suffix = headline ? ` \u2014 ${headline}` : "";
         const bullet = agentBulletPrefix(record.display.type);
@@ -411,6 +424,10 @@ export async function showRunningAgentsMenu(
           label: `${statusIcon} ${record.id.slice(0, SHORT_ID_LENGTH)}  ${bullet}${recordDisplayName(record, record.display.type)}  ${statusLabel(record.lifecycle.status)}  ${duration}${suffix}${ago}`,
         };
       });
+      if (interrupted.length > 0) {
+        items.push({ value: SEPARATOR_ID, label: " " });
+        items.push({ value: "__resume-all", label: `Resume ${interrupted.length} interrupted agent(s)` });
+      }
       if (running.length > 0) {
         items.push({ value: SEPARATOR_ID, label: " " });
         items.push({ value: "__stop-all", label: `Stop ${running.length} running agent(s)` });
@@ -436,6 +453,13 @@ export async function showRunningAgentsMenu(
     const delegator = createDelegatingComponent(agentList);
 
     agentList.onSelect = async (item) => {
+      if (item.value === "__resume-all") {
+        const manager = getManager();
+        const paused = interrupted.filter((r) => r.lifecycle.status === "interrupted");
+        if (manager) resumeInterruptedAgents(ctx, manager, paused);
+        done(undefined);
+        return;
+      }
       if (item.value === "__stop-all") {
         for (const r of running) {
           getManager()?.abort(r.id, "user");
