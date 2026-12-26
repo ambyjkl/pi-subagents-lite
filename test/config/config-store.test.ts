@@ -984,6 +984,25 @@ describe("ConfigStore lifecycle", () => {
     expect(store.concurrency.default).toBe(4);
   });
 
+  it("reload starts from the session layer it is given, and fills in what that lacks", () => {
+    const store = new ConfigStore(memIO().io);
+    store.mutate.session.setOverride("Explore", "session/explore");
+    store.mutate.concurrency.setDefault(9, "session");
+    store.mutate.session.setShowCost(true);
+
+    const reloaded = new ConfigStore(memIO().io);
+    reloaded.reload(store.sessionLayer);
+
+    expect(reloaded.sessionModelOverride("Explore")).toBe("session/explore");
+    expect(reloaded.concurrency.default).toBe(9);
+    expect(reloaded.agent.showCost).toBe(true);
+
+    reloaded.reload({ showCost: true });
+    expect(reloaded.agent.showCost).toBe(true);
+    expect(reloaded.sessionDefaultModel).toBeNull();
+    expect(reloaded.concurrency.default).toBe(4);
+  });
+
   it("reload re-syncs deps", () => {
     const { io } = memIO({
       global: { agent: { default: null, forceBackground: false, showCost: true, widgetCompact: true } },

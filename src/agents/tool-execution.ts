@@ -10,7 +10,8 @@ import type { ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-
 
 import type { AgentManager } from "./agent-manager.ts";
 import type { SubagentAgentManager } from "./subagent-context.ts";
-import { SHORT_ID_LENGTH, statusLabel, type AgentRecord, type ThinkingLevel } from "../types.ts";
+import { isContinuable } from "./conversation.ts";
+import { isLiveRecord, SHORT_ID_LENGTH, statusLabel, type AgentRecord, type ThinkingLevel } from "../types.ts";
 import type { AgentConfig } from "./types.ts";
 import { getAgentConfig, resolveTypeOrDiscover } from "./agent-types.ts";
 import { formatAgentMessage, PARENT_AGENT_SENDER } from "./message-provenance.ts";
@@ -221,18 +222,12 @@ function shortId(record: AgentRecord): string {
   return record.id.slice(0, SHORT_ID_LENGTH);
 }
 
-/** Running, queued, or parked for the user's input: the agents StopAgent can act on. */
-function isStoppable(record: AgentRecord): boolean {
-  const { status } = record.lifecycle;
-  return status === "running" || status === "queued" || status === "awaiting_input";
-}
-
 /**
- * Build a compact list of running (or queued, or awaiting input) agents.
+ * Build a compact list of the agents StopAgent can act on: running, queued or parked.
  * Format: "short_id (type), short_id (type)" — one line, easy for LLM to parse.
  */
 function formatRunningAgents(): string {
-  const agents = getManager()!.listAgents().filter(isStoppable);
+  const agents = getManager()!.listAgents().filter(isLiveRecord);
 
   if (agents.length === 0) return "none";
 
@@ -278,7 +273,7 @@ export async function executeStopAgentTool(
   const manager = getManager()!;
   const record = resolveAgent(params.agent_id, () => `Running agents: ${formatRunningAgents()}`);
 
-  if (!isStoppable(record)) {
+  if (!isLiveRecord(record)) {
     const name = record.workflow ? `Workflow run ${shortId(record)}` : `Agent ${shortId(record)}`;
     return successResult(`${name} is already ${record.lifecycle.status}. Running agents: ${formatRunningAgents()}`);
   }
@@ -339,7 +334,7 @@ export async function executeMessageAgentTool(
   }
   const wasRunning = record.lifecycle.status === "running";
 
-  if (!wasRunning && !record.execution.session) {
+  if (!wasRunning && !isContinuable(record)) {
     return successResult(
       `Agent ${shortId(record)} is ${statusLabel(record.lifecycle.status)} with no live session. Message not sent.`,
     );

@@ -94,6 +94,7 @@ function agentWidgetMock() {
   return {
     AgentWidget: class AgentWidget {
       update(): void {}
+      setUICtx(): void {}
       ensureTimer(): void {}
       dispose(): void {}
     },

@@ -1,4 +1,4 @@
-import { isLiveRecord, SHORT_ID_LENGTH, type AgentRecord } from "./types.ts";
+import { isActiveRecord, isLiveRecord, SHORT_ID_LENGTH, type AgentRecord } from "./types.ts";
 
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -6,6 +6,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { matchesKey, isKeyRelease, getKeybindings } from "@earendil-works/pi-tui";
 import { registerAgents, setAgentScanDirs, scanAndMerge } from "./agents/agent-types.ts";
 import { AgentManager } from "./agents/agent-manager.ts";
+import { restoreAgents, type ContinueRestored } from "./agents/restore-agents.ts";
 import { AgentWidget, type UICtx } from "./ui/agent-widget.ts";
 import { openRecordDetails } from "./ui/record-details.ts";
 import { SpawnCoordinator } from "./spawn/spawn-coordinator.ts";
@@ -13,6 +14,8 @@ import { toolCallListener } from "./agents/tool-execution.ts";
 import { invalidateAgentRow, cleanupInvalidations } from "./ui/renderer.ts";
 import { registerAgentTool } from "./registration.ts";
 import { createSessionLiveness } from "./session-liveness.ts";
+import type { SessionLayer } from "./config/config-store.ts";
+import { keepSessionLayer, takeSessionLayer } from "./config/reload-handoff.ts";
 import { registerWorkflowTool } from "./workflows/workflow-tool.ts";
 import { setWorkflowScanDirs, scanWorkflows } from "./workflows/workflow-registry.ts";
 import { workflowFolders } from "./workflows/workflow-discovery.ts";
@@ -129,14 +132,17 @@ async function scanAndRegisterWorkflows(pi: ExtensionAPI, ctx: ExtensionContext)
   registerWorkflowTool(pi);
 }
 
-export async function loadConfigAndRegisterAgents(ctx: ExtensionContext): Promise<void> {
+export async function loadConfigAndRegisterAgents(
+  ctx: ExtensionContext,
+  keptLayer?: Partial<SessionLayer>,
+): Promise<void> {
   // Project config (.pi/subagents-lite.json) loads only in trusted projects,
   // mirroring the .pi/agents scan-dir gate in scanAndRegisterAgents.
   const projectDir = ctx.isProjectTrusted() ? path.join(ctx.cwd, ".pi") : undefined;
   getStore().setProjectDir(projectDir);
   // ConfigStore is authoritative for config + session overrides + widget/manager
   // side effects.
-  getStore().reload();
+  getStore().reload(keptLayer);
   ensureManagerAndWidget();
   await scanAndRegisterAgents(ctx);
 }
@@ -226,7 +232,9 @@ export function setupEventListeners(pi: ExtensionAPI): void {
   // sees agents spawned later and never reports another session's activity.
   const sessionLiveness = createSessionLiveness((sessionId) => {
     if (getSessionCtx().sessionManager.getSessionId() !== sessionId) return false;
-    return getManager()?.listAgents().some(isLiveRecord) ?? false;
+    // An interrupted agent does nothing until the user resumes it, and it survives the session's unload.
+    const isWorking = (record: AgentRecord) => isLiveRecord(record) && record.lifecycle.status !== "interrupted";
+    return getManager()?.listAgents().some(isWorking) ?? false;
   });
 
   pi.on("tool_call", toolCallListener);
@@ -241,11 +249,13 @@ export function setupEventListeners(pi: ExtensionAPI): void {
   });
 
   let unregisterTerminalInput: (() => void) | undefined;
+  let continueRestored: ContinueRestored | undefined;
 
-  pi.on("session_start", async (_event: unknown, ctx: ExtensionContext) => {
+  pi.on("session_start", async (event, ctx) => {
     setSessionCtx(ctx);
     sessionLiveness.register(ctx);
-    await loadConfigAndRegisterAgents(ctx);
+    const keptLayer = takeSessionLayer(ctx.sessionManager.getSessionId());
+    await loadConfigAndRegisterAgents(ctx, event.reason === "reload" ? keptLayer : undefined);
     // Re-register with updated agent type list (now includes user/project agents)
     registerAgentTool(pi);
     await scanAndRegisterWorkflows(pi, ctx);
@@ -255,6 +265,19 @@ export function setupEventListeners(pi: ExtensionAPI): void {
     }
     // Sync compact mode with initial tool expansion state
     getStore().notifyToolsExpanded(false);
+    continueRestored = restoreAgents(ctx, getManager()!, getCoordinator()!, event.reason === "reload");
+    if (getManager()!.listAgents().length > 0) {
+      getWidget()?.setUICtx(ctx.ui as unknown as UICtx);
+      getWidget()?.ensureTimer();
+      getWidget()?.update();
+    }
+  });
+
+  // Emitted once the session_start handlers of all extensions ran, so models they register are there.
+  pi.on("resources_discover", () => {
+    const run = continueRestored;
+    continueRestored = undefined;
+    run?.();
   });
 
   // Same as /agents → "Clear done", on every successful compaction of this (main) session,
@@ -274,24 +297,34 @@ export function setupEventListeners(pi: ExtensionAPI): void {
     }
   });
 
-  pi.on("session_shutdown", async (_event: unknown, ctx: ExtensionContext) => {
+  pi.on("session_shutdown", async (event, ctx) => {
+    continueRestored = undefined;
     sessionLiveness.release(ctx);
     const currentManager = getManager();
     if (currentManager) {
-      const active = currentManager.listAgents().filter(isLiveRecord);
+      const saved = currentManager.savesAgents();
+      // A saved agent that is parked loses nothing here.
+      const active = currentManager.listAgents().filter(saved ? isActiveRecord : isLiveRecord);
       if (active.length > 0 && ctx.hasUI) {
         // Pi's teardown aborts the active turn and awaits it before emitting this event, and that
         // abort is what stops a bound Workflow run. A run still running here is one whose stop was
         // never acknowledged, or one whose call already handed the wait back, so this notice claims
         // only that watching ended.
-        const killed = active.filter((r) => !r.workflow).length;
-        const detached = active.length - killed;
+        const interrupted = active.filter((r) => !r.workflow).length;
+        const detached = active.length - interrupted;
         const claims: string[] = [];
-        if (killed > 0) claims.push(`${killed} agent(s) killed by reload`);
+        if (interrupted > 0 && !saved) claims.push(`${interrupted} agent(s) killed: this session is not saved`);
+        else if (interrupted > 0 && event.reason === "reload")
+          claims.push(`${interrupted} agent(s) interrupted by the reload; they resume after it`);
+        else if (interrupted > 0)
+          claims.push(`${interrupted} agent(s) interrupted; you can resume them when you reopen this session`);
         if (detached > 0)
           claims.push(`${detached} workflow run(s) are no longer watched; their remote outcomes are unknown`);
         ctx.ui.notify(claims.join(". "), "warning");
       }
+    }
+    if (event.reason === "reload") {
+      keepSessionLayer(ctx.sessionManager.getSessionId(), getStore().sessionLayer);
     }
     // Dispose coordinator, store, widget, then manager
     cleanupInvalidations();

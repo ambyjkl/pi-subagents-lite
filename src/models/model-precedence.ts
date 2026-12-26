@@ -116,7 +116,7 @@ export interface SubagentsConfig {
 
 /**
  * Session-only model overrides: "default" plus per-agent-type entries.
- * Not persisted — cleared on session_start.
+ * Not persisted — cleared on session_start, except after a `/reload`.
  */
 export interface SessionModelOverrides {
   default: string | null;

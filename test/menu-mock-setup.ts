@@ -54,6 +54,7 @@ const hoisted = vi.hoisted(() => {
     scheduleSwitch: vi.fn<AgentManager["scheduleSwitch"]>(() => undefined),
     cancelScheduledSwitch: vi.fn<AgentManager["cancelScheduledSwitch"]>(),
     submit: vi.fn(),
+    resumeInterrupted: vi.fn<AgentManager["resumeInterrupted"]>(() => true),
     spawn: vi.fn<AgentManager["spawn"]>(() => "agent-id-123"),
     clear: vi.fn(),
   };

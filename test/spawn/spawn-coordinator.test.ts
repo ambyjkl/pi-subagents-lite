@@ -87,6 +87,7 @@ function makeMockManager(opts: { pendingGate?: boolean } = {}): AgentManager & M
       records.delete(id);
     }),
     detachParentInterrupt: vi.fn(),
+    persist: vi.fn(),
     getSpawnCalls: () => spawnCalls,
     getGateResolver: (id: string) => gateResolvers.get(id),
     dispose: async () => {
@@ -118,6 +119,7 @@ interface MockManager {
   /** Drop a record the way Clear does: the batch must still deliver what it promised. */
   remove: (id: string) => void;
   detachParentInterrupt: (id: string) => void;
+  persist: (record: AgentRecord) => void;
   getSpawnCalls: () => SpawnCall[];
   getGateResolver: (id: string) => ((value: string) => void) | undefined;
   dispose: () => Promise<void>;

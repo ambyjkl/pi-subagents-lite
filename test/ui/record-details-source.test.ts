@@ -2,9 +2,10 @@
  * record-details-source — the transcript source `openRecordDetails` hands its viewer, captured there.
  * Spacing and folding ownership are properties of that source, not of painted copy.
  */
-import { describe, expect, it, vi } from "vite-plus/test";
-import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { makeAgentRecord, shellMock } from "../fixtures.js";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { SessionManager, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { makeAgentRecord, shellMock, tempDirFixture } from "../fixtures.js";
+import { asAgentSession } from "../pi-boundaries.js";
 import type { ConversationViewerOptions, TranscriptEntry, TranscriptSource } from "../../src/ui/conversation-viewer.js";
 import type { WorkflowDisplayItem } from "../../src/workflows/stream-view.js";
 
@@ -71,5 +72,47 @@ describe("a Workflow run's transcript source", () => {
     expect(tools).toHaveLength(2);
     expect(first).toBeLessThan(tools[0]!);
     expect(Math.max(...tools)).toBeLessThan(second);
+  });
+});
+
+describe("the transcript source of a restored agent", () => {
+  const temp = tempDirFixture("record-details-source");
+  afterEach(temp.teardown);
+
+  it("reads the saved conversation, and follows the session once the agent runs again", async () => {
+    const { openRecordDetails } = await import("../../src/ui/record-details.js");
+    const saved = SessionManager.create("/", temp.setup(), { id: "saved-agent" });
+    const say = (content: string) => ({ role: "user" as const, content, timestamp: 1 });
+    saved.appendMessage(say("the task"));
+    const record = makeAgentRecord({
+      lifecycle: { status: "interrupted" },
+      execution: { settled: true, settlementCount: 0, sessionFile: saved.getSessionFile() },
+    });
+    await openRecordDetails(ui, record);
+    const source = captured.source!;
+    expect(source.messages).toMatchObject([say("the task")]);
+
+    const changed = vi.fn();
+    const close = source.subscribe(changed);
+    let emit: (() => void) | undefined;
+    const session = asAgentSession({
+      messages: [say("the task"), say("continue")],
+      getContextUsage: () => undefined,
+      subscribe: (listener: () => void) => {
+        emit = listener;
+        return () => {
+          emit = undefined;
+        };
+      },
+    });
+    record.execution.session = session;
+    for (const opened of record.execution.onSessionOpened!) opened(session);
+
+    expect(source.messages).toHaveLength(2);
+    changed.mockClear();
+    emit!();
+    expect(changed).toHaveBeenCalled();
+    close();
+    expect(emit).toBeUndefined();
   });
 });

@@ -3,7 +3,7 @@
  *
  * A lightweight informational tool that lists agents from the manager and
  * returns a clear message about not polling for status. Output is
- * limit-bounded: every in-progress agent (running, queued, awaiting input) always appears,
+ * limit-bounded: every in-progress agent (running, queued, awaiting input, interrupted) always appears,
  * then settled agents (all other statuses) most-recently-settled first,
  * capped at the configured agentStatusLimit. Hidden settled agents are
  * summarized in one line.
@@ -19,6 +19,9 @@ import { getManager, getStore } from "../shell.ts";
 const AWAITING_INPUT_HINT =
   "in chat mode with the user, its turn ended, may hold a question or interim output; NOT finished: do not treat it as done, merge its branch or remove its worktree";
 
+const INTERRUPTED_HINT =
+  "pi was closed or crashed while it was working, paused; NOT finished: do not treat it as done, merge its branch or remove its worktree, and leave resuming it to the user";
+
 /** What the listing adds after a subagent's status: its one-line description and its worktree. A
  * Workflow run's description is its endpoint address, and its row is the status then the note. */
 function rowExtras(record: AgentRecord): string {
@@ -26,13 +29,14 @@ function rowExtras(record: AgentRecord): string {
   const parts: string[] = [];
   if (record.lifecycle.status === "awaiting_input") {
     parts.push(AWAITING_INPUT_HINT);
+  } else if (record.lifecycle.status === "interrupted") {
+    parts.push(INTERRUPTED_HINT);
   } else if (record.lifecycle.status === "running" && record.lifecycle.resumedBy === "user") {
-    // An awaiting agent the user answered never reported "completed"; one that finished and was restarted did.
-    parts.push(
-      record.lifecycle.resumedFromAwaiting
-        ? "answered by the user after it stopped for input"
-        : "resumed by the user (earlier completed report is stale)",
-    );
+    // An awaiting or interrupted agent never reported "completed"; one that finished and was restarted did.
+    const { resumedFromAwaiting, resumedFromInterrupted } = record.lifecycle;
+    if (resumedFromAwaiting) parts.push("answered by the user after it stopped for input");
+    else if (resumedFromInterrupted) parts.push("resumed by the user after it was interrupted");
+    else parts.push("resumed by the user (earlier completed report is stale)");
   }
   if (description) parts.push(`description: ${description}`);
   if (record.display.worktreePath) parts.push(`worktree_path: ${record.display.worktreePath}`);

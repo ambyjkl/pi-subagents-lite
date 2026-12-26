@@ -22,7 +22,7 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { isActiveRecord, type AgentRecord } from "../types.ts";
+import { isActiveRecord, isLiveRecord, type AgentRecord } from "../types.ts";
 import { type SessionLike } from "../agents/usage.ts";
 import { extractText } from "../prompt/context.ts";
 import { finishedIconAndStatus } from "./status-line.ts";
@@ -1192,9 +1192,9 @@ export class ConversationViewer implements Component {
     }
   }
 
-  /** The record's session is the capability flag: steering, thinking blocks and tool calls exist only behind one. */
+  /** A session, open or saved, is the capability flag: steering, thinking blocks and tool calls exist only behind one. */
   private sessionBacked(): boolean {
-    return !!this.record.execution.session;
+    return !!this.record.execution.session || !!this.record.execution.sessionFile;
   }
 
   /** Stopped after a user steer and waiting for the reply (ADR-0015). */
@@ -1203,7 +1203,7 @@ export class ConversationViewer implements Component {
   }
 
   private isStoppable(): boolean {
-    return !!this.onStop && (isActiveRecord(this.record) || this.isAwaiting());
+    return !!this.onStop && isLiveRecord(this.record);
   }
 
   /** Chat mode can be switched on any agent whose conversation is open here. */

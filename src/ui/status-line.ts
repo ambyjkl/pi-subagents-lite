@@ -24,6 +24,7 @@ export function finishedIconAndStatus(
     case "queued":
       return { icon, statusText: "" };
     case "awaiting_input":
+    case "interrupted":
       return { icon, statusText: theme.fg("warning", ` ${statusLabel(lifecycle.status)}`) };
     case "turn_limited":
       return { icon, statusText: theme.fg("warning", " (turn limit)") };

@@ -6,7 +6,7 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { getSessionCtx } from "../shell.ts";
 import type { AgentManager } from "../agents/agent-manager.ts";
 import { finishedIconAndStatus } from "./status-line.ts";
-import type { AgentRecord } from "../types.ts";
+import { isParkedRecord, type AgentRecord } from "../types.ts";
 import type { Theme } from "./types.ts";
 import type { ModelThinkingPlacement } from "../config/types.ts";
 import { formatCost, getSessionContextPercent } from "../agents/usage.ts";
@@ -553,8 +553,8 @@ export class AgentWidget {
     const cutoff = Date.now() - this.finishedRetentionMinutes * MINUTE_MS;
 
     for (const a of allAgents) {
-      // An agent awaiting input is alive, not finished: it never ages out, so it rides with the running rows.
-      if (a.lifecycle.status === "running" || a.lifecycle.status === "awaiting_input") running.push(a);
+      // A parked agent is alive, not finished: it never ages out, so it rides with the running rows.
+      if (a.lifecycle.status === "running" || isParkedRecord(a)) running.push(a);
       else if (a.lifecycle.status === "queued") queued.push(a);
       else if (a.lifecycle.completedAt !== undefined && a.lifecycle.completedAt >= cutoff) finished.push(a);
     }
@@ -929,8 +929,8 @@ export class AgentWidget {
     const runningBlocks: LazyRenderBlock[] = running.map((a) => ({
       height: this.getBlockHeight(a),
       render: () => {
-        // An awaiting-input row is static (no spinner, no activity line): drawn like a finished one.
-        if (a.lifecycle.status === "awaiting_input") return this.buildFinishedBlocks([a], theme, w)[0];
+        // A parked row is static (no spinner, no activity line): drawn like a finished one.
+        if (isParkedRecord(a)) return this.buildFinishedBlocks([a], theme, w)[0];
         this.hasAnimatedRows = true;
         return this.buildRunningBlocks([a], theme, w, frame)[0];
       },

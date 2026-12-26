@@ -1,9 +1,9 @@
 import { getPiInstance, getSessionCtx, getWidget } from "../shell.ts";
-import { SHORT_ID_LENGTH, statusLabel } from "../types.ts";
+import { isLiveRecord, SHORT_ID_LENGTH, statusLabel } from "../types.ts";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AgentRecord, AgentStatus, LiveView, SpawnConfig, ToolActivity } from "../types.ts";
-import type { AgentManager, SpawnOptions } from "../agents/agent-manager.ts";
+import type { AgentManager, ResumeInitiator, SpawnOptions } from "../agents/agent-manager.ts";
 import { buildAgentDetails, formatResultContent } from "../record-result.ts";
 import { NOT_WRITTEN_BY_USER } from "../agents/message-provenance.ts";
 
@@ -57,6 +57,8 @@ interface NudgeMessage {
   details: Record<string, unknown>;
   /** Captured at settlement: the UI-notify fallback needs a live context, not the gone session. */
   spawnCtx?: ExtensionContext;
+  /** Only put it in the transcript: the parent reads it when it next runs, and is not woken for it. */
+  quiet?: boolean;
 }
 
 // --- Constants ---
@@ -78,6 +80,13 @@ const RESUME_NOTICE =
 const AWAITING_INPUT_NOTICE =
   "The user is in a conversation with this subagent (chat mode) and its turn ended, so it is waiting on the user. It may hold a question or interim output. It is NOT done: do not treat it as complete, merge its branch or remove its worktree. Nothing is needed from you now; a completion notification will arrive when it finishes.";
 
+/**
+ * Body of the quiet record that an agent was cut off and stays paused. The user was asked about it, so
+ * the main agent must neither resume it nor redo its work without being told to.
+ */
+const INTERRUPTED_NOTICE =
+  "pi was closed or crashed while this subagent was working. It is paused, and it is NOT done: do not treat it as complete, merge its branch or remove its worktree. The user decides whether it continues, so do not resume it or redo its task unless the user asks. A completion notification will arrive if it is resumed and finishes.";
+
 /** Opens the completion nudge of a run the user restarted, so it reads as replacing the earlier report. */
 const RESUMED_RUN_NOTE = "(Resumed by the user after an earlier report; this report supersedes it.)";
 
@@ -89,13 +98,6 @@ export class SpawnCoordinator {
 
   /** Pending settlement deliveries, one per agent (the latest wins), batched within the delay window. */
   private pendingNudges = new Map<string, NudgeMessage>();
-
-  /**
-   * Agents whose latest settlement the parent was told about: a delivered completion nudge, or
-   * the inline result of a foreground Agent call. Only these need a notice when the user resumes
-   * them; for any other the parent has not seen a report that could go stale.
-   */
-  private reportedToParent = new Set<string>();
 
   private nudgeTimer: ReturnType<typeof setTimeout> | null = null;
   private stopWaitingForTurn?: () => void;
@@ -194,10 +196,36 @@ export class SpawnCoordinator {
       await Promise.race([record.execution.promise, backgroundReady]);
       // Still foreground: the tool call returns the result inline, so the parent has it. An
       // awaiting-input result is not a report the user's answer could make stale.
-      if (!isBackground && record.lifecycle.status !== "awaiting_input") this.reportedToParent.add(agentId);
+      if (!isBackground && record.lifecycle.status !== "awaiting_input") this.setReported(record, true);
     }
 
     return { agentId, record, isBackground };
+  }
+
+  /**
+   * Take over the agents an earlier process, or this one before a reload, left behind (ADR-0016).
+   * Whatever they were spawned as, no tool call waits for them now, so an unfinished one reports like a
+   * background agent, and an outcome the parent never got is delivered. `wakeParent` false only
+   * records it: a parent opened again after a crash should not start working on its own.
+   */
+  adoptRestored(ctx: ExtensionContext, records: AgentRecord[], wakeParent: boolean): void {
+    for (const record of records) {
+      const liveView: LiveView = { activeTools: new Map(), responseText: "" };
+      record.execution.liveView = liveView;
+      record.execution.liveViewCallbacks = this.createLiveViewCallbacks(liveView);
+      record.execution.spawnCtx = ctx;
+      if (isLiveRecord(record)) {
+        this.backgroundAgentIds.add(record.id);
+      } else if (!record.execution.reportedToParent) {
+        this.scheduleNudge({ ...this.settlementMessage(record), quiet: !wakeParent });
+      }
+    }
+  }
+
+  /** Remember across restarts whether the parent knows of the agent's latest settlement. */
+  private setReported(record: AgentRecord, reported: boolean): void {
+    record.execution.reportedToParent = reported;
+    this.manager.persist(record);
   }
 
   /** Read the live view for an agent. Widget calls this. */
@@ -260,9 +288,11 @@ export class SpawnCoordinator {
     this.cancelNudgeFlush();
     const batch = [...this.pendingNudges.values()];
     this.pendingNudges.clear();
+    // One turn answers the whole batch, so the last message that may start one does.
+    const waking = batch.filter((message) => !message.quiet).at(-1);
     let delivered = false;
-    for (const [index, message] of batch.entries()) {
-      if (this.emitIndividualNudge(message, triggerTurn && index === batch.length - 1)) delivered = true;
+    for (const message of batch) {
+      if (this.emitIndividualNudge(message, triggerTurn && message === waking) && !message.quiet) delivered = true;
     }
     return delivered;
   }
@@ -308,19 +338,19 @@ export class SpawnCoordinator {
    * When the user did it, directly in the subagent, the main agent cannot know: if it was told the
    * agent completed, it is now told promptly that the report is superseded, so it never acts on it.
    * Its next completion nudge is then marked as the resumed run's. A resume by the main agent's own
-   * MessageAgent needs no notice.
+   * MessageAgent needs no notice, and neither does an interrupted agent: it never reported completion.
    */
-  onAgentResumed(record: AgentRecord, by: "user" | "agent"): void {
+  onAgentResumed(record: AgentRecord, by?: ResumeInitiator): void {
     this.pendingNudges.delete(record.id);
-    const wasReported = this.reportedToParent.delete(record.id);
-    if (by === "user" && wasReported) this.emitResumeNotice(record);
+    const wasReported = record.execution.reportedToParent;
+    this.setReported(record, false);
+    if (by === "user" && wasReported && !record.lifecycle.resumedFromInterrupted) this.emitResumeNotice(record);
   }
 
   dispose(): void {
     this.disposed = true;
     this.cancelNudgeFlush();
     this.pendingNudges.clear();
-    this.reportedToParent.clear();
     this.backgroundAgentIds.clear();
   }
 
@@ -358,7 +388,8 @@ export class SpawnCoordinator {
     const pi = getPiInstance();
     if (!pi) return false;
 
-    this.reportedToParent.add(message.agentId);
+    const record = this.manager.getRecord(message.agentId);
+    if (record) this.setReported(record, true);
     try {
       pi.sendMessage(
         { customType: "subagent-result", content: message.content, details: message.details, display: true },
@@ -394,7 +425,10 @@ export class SpawnCoordinator {
     const status = record.lifecycle.status;
     // A run the user restarted by typing into the subagent: the main agent may hold an earlier
     // report from it, and this one replaces that.
-    const resumedByUser = record.lifecycle.resumedBy === "user" && !record.lifecycle.resumedFromAwaiting;
+    const resumedByUser =
+      record.lifecycle.resumedBy === "user" &&
+      !record.lifecycle.resumedFromAwaiting &&
+      !record.lifecycle.resumedFromInterrupted;
     const body = `${resumedByUser ? `${RESUMED_RUN_NOTE}\n\n` : ""}${formatResultContent(record)}`;
     // A remote run has no usage accounting: its snapshot asks for none rather than carrying zeros.
     const details = buildAgentDetails(record, { includeStatus: true, includeStats: !workflow });
@@ -412,11 +446,25 @@ export class SpawnCoordinator {
   }
 
   /**
-   * Record that a background agent stopped for the user's input. Never wakes or steers the parent
-   * (triggerTurn false, busy or idle): a busy parent sees it at its next turn boundary, an idle one
-   * just has it in the transcript. A foreground agent says so in its inline tool result instead.
+   * Record that a background agent stopped for the user's input. A foreground agent says so in its
+   * inline tool result instead.
    */
   private emitAwaitingInputNotice(record: AgentRecord): void {
+    this.emitUnfinishedNotice(record, AWAITING_INPUT_NOTICE, "waiting on the user");
+  }
+
+  /** Record, once per interruption, that an agent was cut off and the user left it paused. */
+  noteInterrupted(record: AgentRecord): void {
+    this.setReported(record, true);
+    this.emitUnfinishedNotice(record, INTERRUPTED_NOTICE, "interrupted");
+  }
+
+  /**
+   * Record that an agent stopped without being done. Never wakes or steers the parent (triggerTurn
+   * false, busy or idle): a busy parent sees it at its next turn boundary, an idle one just has it in
+   * the transcript.
+   */
+  private emitUnfinishedNotice(record: AgentRecord, body: string, summary: string): void {
     if (this.disposed) return;
     const pi = getPiInstance();
     if (!pi) return;
@@ -427,7 +475,7 @@ export class SpawnCoordinator {
       pi.sendMessage(
         {
           customType: "subagent-result",
-          content: `[${label}. ${NOT_WRITTEN_BY_USER}]\n\n${AWAITING_INPUT_NOTICE}`,
+          content: `[${label}. ${NOT_WRITTEN_BY_USER}]\n\n${body}`,
           details,
           display: true,
         },
@@ -435,7 +483,7 @@ export class SpawnCoordinator {
       );
     } catch {
       try {
-        record.execution.spawnCtx?.ui?.notify(`[${label}] Not finished: waiting on the user`, "info");
+        record.execution.spawnCtx?.ui?.notify(`[${label}] Not finished: ${summary}`, "info");
       } catch {
         // ctx may be stale if the session was replaced
       }

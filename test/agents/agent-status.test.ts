@@ -255,6 +255,24 @@ describe("AgentStatus", () => {
     expect(output.indexOf("aaa11111")).toBeLessThan(output.indexOf("bbb22222"));
   });
 
+  it("lists an interrupted agent as unfinished, and does not call an earlier report stale once it runs again", async () => {
+    const agent = (lifecycle: Record<string, unknown>) => ({
+      id: "aaa11111aaa11111",
+      display: { type: "builder" },
+      lifecycle: { startedAt: 100, ...lifecycle },
+    });
+    const read = async () =>
+      (await executeAgentStatusTool("call", {}, undefined, undefined, asExtensionContext({}))).content[0].text;
+
+    mockListAgents.mockReturnValue([agent({ status: "interrupted", completedAt: 150 })]);
+    expect(await read()).toMatch(/aaa11111 \(builder\) interrupted.*NOT finished.*do not treat it as done/);
+
+    mockListAgents.mockReturnValue([agent({ status: "running", resumedBy: "user", resumedFromInterrupted: true })]);
+    const resumed = await read();
+    expect(resumed).toContain("resumed by the user after it was interrupted");
+    expect(resumed).not.toContain("stale");
+  });
+
   it("notes that a running agent was answered by the user after it stopped for input", async () => {
     mockListAgents.mockReturnValue([
       {

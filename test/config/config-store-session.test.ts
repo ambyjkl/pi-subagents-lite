@@ -2,7 +2,7 @@
  * config-store-session.test.ts — ConfigStore session-only state.
  *
  * Session overrides and session concurrency are in-memory only: never
- * persisted, cleared on reload. The session showCost override sits above
+ * persisted, cleared on reload unless handed back in. The session showCost override sits above
  * the persisted value and syncs the widget.
  */
 

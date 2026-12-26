@@ -121,8 +121,12 @@ A completion notification delivered to the parent when no tool call is left wait
 _Avoid_: Callback, notification
 
 **Awaiting input**:
-The non-final status (`awaiting_input`) of an agent whose turn ended while it was in **Chat mode** (ADR-0015). Unlike **Settled**, the session stays alive and the agent is resumable: a user continue or a **MessageAgent** message returns it to running (chat mode unchanged, so it may park again), and the user can **Submit** it, which completes it with one **Nudge**. It sends no completed **Nudge** (a background agent gets one quiet, non-triggering record that says it is not done), holds no concurrency slot, is exempt from the **Watchdog**, is kept by compaction, is stoppable, and cannot be cleared while awaiting. AgentStatus always lists it.
+The non-final status (`awaiting_input`) of an agent whose turn ended while it was in **Chat mode** (ADR-0015). Unlike **Settled**, its task is still open: a user continue or a **MessageAgent** message returns it to running (chat mode unchanged, so it may park again), and the user can **Submit** it, which completes it with one **Nudge**. It sends no completed **Nudge** (a background agent gets one quiet, non-triggering record that says it is not done), holds no concurrency slot, is exempt from the **Watchdog**, is kept by compaction, is stoppable, and cannot be cleared while awaiting. AgentStatus always lists it.
 _Avoid_: Paused, blocked, waiting, idle
+
+**Interrupted**:
+The non-final status (`interrupted`) of an agent that was running or queued when pi went away, after it was restored from disk (ADR-0016). It does nothing and holds no concurrency slot until it is resumed: automatically when a `/reload` cut it off, otherwise by the user or a **MessageAgent** message. It can be stopped or cleared one at a time; "Clear all" and compaction leave it alone. AgentStatus always lists it as not finished.
+_Avoid_: Crashed, killed, suspended
 
 **Chat mode**:
 `lifecycle.chatMode`: a per-agent switch the user flips (`c` in the conversation viewer, "Chat mode" in the `/agents` agent actions). Inert until the next plain turn end, where on makes the outcome **Awaiting input** and off makes it completed. Aborted, error and turn-limit outcomes keep their status. It persists across runs until the user turns it off or submits; no steer, stop or continue changes it. **Submit** (`s` while awaiting in chat mode) completes the agent, clears chat mode and sends one **Nudge**. A user steer of a running agent is stored with a one-line prefix saying it is from the user and what to do (reply, or address it and finish), which the viewer hides; continuing a parked or settled agent and **MessageAgent** text get none.
@@ -140,11 +144,11 @@ The link that makes a foreground Subagent stop or cancel when its parent run is 
 _Avoid_: Parent abort signal, interrupt listener, parent signal binding
 
 **Settled**:
-An agent no longer in progress: completed, turn_limited, aborted, stopped or error. **Awaiting input** is not settled.
+An agent no longer in progress: completed, turn_limited, aborted, stopped or error. **Awaiting input** and **Interrupted** are not settled.
 _Avoid_: Done agent, finished agent, terminal agent
 
 **MessageAgent**:
-The tool that sends input to a Subagent already spawned: a running agent receives it at its next turn boundary, a **Settled** or **Awaiting input** one with a live session restarts (as running, with no **Steered flag**, so it ends completed). It runs parent-ward, the opposite of a **Nudge**. A resume by the user typing into the agent is **Resumed by user**, not this tool.
+The tool that sends input to a Subagent already spawned: a running agent receives it at its next turn boundary, a **Settled**, **Awaiting input** or **Interrupted** one with a conversation, open or saved, restarts (as running, with no **Steered flag**, so it ends completed). It runs parent-ward, the opposite of a **Nudge**. A resume by the user typing into the agent is **Resumed by user**, not this tool.
 _Avoid_: SteerAgent, agent messaging tool, follow-up
 
 **Watchdog**:

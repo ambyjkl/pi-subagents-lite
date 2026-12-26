@@ -47,7 +47,9 @@ export function buildAgentDetails(
     details.toolUses = record.stats.toolUses;
     details.input = record.stats.lifetimeUsage.input;
     details.output = record.stats.lifetimeUsage.output;
-    details.contextPercent = getSessionContextPercent(record.execution.session);
+    details.contextPercent = record.execution.session
+      ? getSessionContextPercent(record.execution.session)
+      : (record.stats.contextPercent ?? null);
     details.durationMs = elapsedMs;
     details.compactions = record.stats.compactionCount;
     details.cost = record.stats.lifetimeUsage.cost;

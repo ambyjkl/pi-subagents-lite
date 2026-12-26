@@ -8,7 +8,13 @@
  * shortcut as an agent; it never gets a session, so no session-keyed capability switches on for it.
  */
 
-import type { ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import {
+  type AgentSession,
+  type ExtensionContext,
+  type ExtensionUIContext,
+  SessionManager,
+} from "@earendil-works/pi-coding-agent";
+import { hasSavedConversation } from "../agents/conversation.ts";
 import { getManager, getStore, getWidget } from "../shell.ts";
 import { isActiveRecord, SHORT_ID_LENGTH, type AgentRecord } from "../types.ts";
 import { detailRows, type WorkflowDetailRow, type WorkflowNodeStatus } from "../workflows/stream-view.ts";
@@ -39,7 +45,8 @@ export async function openRecordDetails(
   widget?.setViewerOpen(true);
   try {
     const session = record.execution.session;
-    if (record.workflow || (!session && !!record.error)) {
+    const saved = !session && hasSavedConversation(record);
+    if (record.workflow || (!session && !saved && !!record.error)) {
       // A run has no session; neither does a record that failed before one was created. Both are shown
       // from the record's own rows; a run's calls fold locally, while pi's flag folds tool output.
       const expand = viewerExpandFlag({ ui });
@@ -52,13 +59,47 @@ export async function openRecordDetails(
         : {};
       return await showTranscript(ui, record, (theme) => recordTranscript(record, theme), wiring);
     }
-    if (!session) {
+    if (!session && !saved) {
       throw new Error(`agent ${record.id.slice(0, SHORT_ID_LENGTH)} has nothing to show`);
     }
-    return await showTranscript(ui, record, () => session, sessionWiring(ui, record, scope));
+    const source = session ?? savedTranscript(record);
+    return await showTranscript(ui, record, () => source, sessionWiring(ui, record, scope));
   } finally {
     widget?.setViewerOpen(false);
   }
+}
+
+/**
+ * The conversation of a restored agent, read from its file: its session is opened only when it runs
+ * again (ADR-0016). When that happens under an open viewer, the transcript goes on from the session.
+ */
+function savedTranscript(record: AgentRecord): TranscriptSource {
+  const saved = SessionManager.open(record.execution.sessionFile!).buildSessionContext().messages;
+  let live: AgentSession | undefined;
+  return {
+    get messages() {
+      return live?.messages ?? saved;
+    },
+    getContextUsage: () => (live ? live.getContextUsage() : { percent: record.stats.contextPercent ?? null }),
+    subscribe: (listener) => {
+      let unsubscribe: (() => void) | undefined;
+      const follow = (session: AgentSession): void => {
+        live = session;
+        unsubscribe = session.subscribe(listener);
+        listener();
+      };
+      if (record.execution.session) {
+        follow(record.execution.session);
+        return () => unsubscribe?.();
+      }
+      const watchers = (record.execution.onSessionOpened ??= new Set());
+      watchers.add(follow);
+      return () => {
+        watchers.delete(follow);
+        unsubscribe?.();
+      };
+    },
+  };
 }
 
 /** Hand the viewer this record's transcript source, with the presentation both surfaces share. */

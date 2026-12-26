@@ -12,8 +12,9 @@
  *   → built-in defaults (ADR-0008). Mutations target one layer; each file
  *   stores only its own keys and the merged config is never written back.
  *
- * Lifecycle: per-session. `reload()` re-reads disk + resets session overrides
- * at session_start. `dispose()` drops deps at session_shutdown.
+ * Lifecycle: per-session. `reload()` re-reads disk + resets the session layer
+ * at session_start, except after a pi `/reload`: then events.ts hands it back in.
+ * `dispose()` drops deps at session_shutdown.
  */
 
 import type { SubagentsConfig, SessionModelOverrides } from "../models/model-precedence.ts";
@@ -158,15 +159,23 @@ export interface ConfigStoreDeps {
   manager?: AgentManager;
 }
 
+/** Everything set for this session only: never saved, but kept over a pi `/reload`. */
+export interface SessionLayer {
+  models: SessionModelOverrides;
+  concurrency: RawConcurrency;
+  /** undefined = the saved setting applies. */
+  showCost: boolean | undefined;
+}
+
+const emptySessionLayer = (): SessionLayer => ({ models: { default: null }, concurrency: {}, showCost: undefined });
+
 export class ConfigStore {
   private globalRaw: RawConfig;
   private projectRaw: RawConfig | null;
   private projectStatus: ProjectLayerStatus;
   private config: SubagentsConfig;
   private io: ConfigIO;
-  private sessionOverrides: SessionModelOverrides = { default: null };
-  private sessionConcurrencyLayer: RawConcurrency = {};
-  private sessionShowCost: boolean | undefined;
+  private session = emptySessionLayer();
   private widget?: AgentWidget;
   private manager?: AgentManager;
   /** Previous tool-expansion state, for ctrl+o compact sync. */
@@ -199,7 +208,7 @@ export class ConfigStore {
   }
 
   get hasSessionShowCost(): boolean {
-    return this.sessionShowCost !== undefined;
+    return this.session.showCost !== undefined;
   }
 
   get agent(): ResolvedAgentSettings {
@@ -212,7 +221,7 @@ export class ConfigStore {
     return {
       defaultModel: a.default ?? null,
       forceBackground: a.forceBackground === true,
-      showCost: this.sessionShowCost ?? a.showCost === true,
+      showCost: this.session.showCost ?? a.showCost === true,
       graceTurns: a.graceTurns ?? 6,
       widgetMaxLines,
       widgetMaxLinesCompact,
@@ -281,7 +290,7 @@ export class ConfigStore {
     models: Record<string, number>;
   } {
     const base = this.config.concurrency;
-    const session = this.sessionConcurrencyLayer;
+    const session = this.session.concurrency;
     return {
       default: session.default ?? base.default,
       providers: { ...base.providers, ...session.providers },
@@ -294,12 +303,17 @@ export class ConfigStore {
     return this.config.workflows;
   }
 
+  /** For the store of the reloaded extension to start from after a pi `/reload`. */
+  get sessionLayer(): SessionLayer {
+    return this.session;
+  }
+
   get sessionDefaultModel(): string | null {
-    return this.sessionOverrides.default ?? null;
+    return this.session.models.default ?? null;
   }
 
   sessionModelOverride(type: string): string | null {
-    return this.sessionOverrides[type] ?? null;
+    return this.session.models[type] ?? null;
   }
 
   /** Whether the global agent layer carries this key (provenance from layer membership). */
@@ -314,7 +328,7 @@ export class ConfigStore {
 
   /** Whether the session layer carries a default model or any per-type override. */
   get hasSessionModelSettings(): boolean {
-    return sessionOverridesHasModelSettings(this.sessionOverrides);
+    return sessionOverridesHasModelSettings(this.session.models);
   }
 
   /** Whether the global agent layer carries a model setting (model family or per-type key). */
@@ -336,12 +350,12 @@ export class ConfigStore {
   }
 
   get sessionConcurrency(): RawConcurrency {
-    return { ...this.sessionConcurrencyLayer };
+    return { ...this.session.concurrency };
   }
 
   /** Whether the session layer carries any concurrency entry (default, provider, or model). */
   get hasSessionConcurrencySettings(): boolean {
-    return concurrencyLayerHasSettings(this.sessionConcurrencyLayer);
+    return concurrencyLayerHasSettings(this.session.concurrency);
   }
 
   /** Whether the global layer carries any concurrency entry. */
@@ -370,7 +384,7 @@ export class ConfigStore {
       agentConfig,
       config: this.config,
       parentModelId,
-      sessionOverrides: this.sessionOverrides,
+      sessionOverrides: this.session.models,
     });
   }
 
@@ -391,7 +405,7 @@ export class ConfigStore {
         this.clearAtTarget(
           target,
           () => {
-            delete this.sessionOverrides[type];
+            delete this.session.models[type];
           },
           (layer) => {
             if (layer.agent) delete layer.agent[type];
@@ -403,7 +417,7 @@ export class ConfigStore {
         this.clearAtTarget(
           target,
           () => {
-            this.sessionOverrides = { default: null };
+            this.session.models = { default: null };
           },
           (layer) => this.clearAgentModelKeys(layer),
         );
@@ -411,7 +425,7 @@ export class ConfigStore {
       setForceBackground: (enabled: boolean) => this.setAgentLayerEntry("forceBackground", enabled, "global"),
       setShowCost: (enabled: boolean): void => {
         this.globalAgent().showCost = enabled;
-        this.sessionShowCost = undefined;
+        this.session.showCost = undefined;
         this.commitGlobal();
         this.widget?.setShowCost(enabled);
         this.syncWidgetStatsVisibility();
@@ -553,7 +567,7 @@ export class ConfigStore {
         this.clearAtTarget(
           target,
           () => {
-            this.sessionConcurrencyLayer = {};
+            this.session.concurrency = {};
           },
           (layer) => {
             delete layer.concurrency;
@@ -565,23 +579,23 @@ export class ConfigStore {
     session: {
       /** Not persisted; key "default" sets the session-wide default. */
       setOverride: (type: string, model: string): void => {
-        this.sessionOverrides[type] = model;
+        this.session.models[type] = model;
       },
       clearOverride: (type: string): void => {
-        delete this.sessionOverrides[type];
+        delete this.session.models[type];
       },
       clearAll: (): void => {
-        this.sessionOverrides = { default: null };
+        this.session.models = { default: null };
       },
       /** Not persisted. */
       setShowCost: (enabled: boolean): void => {
-        this.sessionShowCost = enabled;
+        this.session.showCost = enabled;
         this.widget?.setShowCost(enabled);
         this.syncWidgetStatsVisibility();
       },
       /** Revert to config value. */
       clearShowCost: (): void => {
-        this.sessionShowCost = undefined;
+        this.session.showCost = undefined;
         this.widget?.setShowCost(this.config.agent.showCost === true);
         this.syncWidgetStatsVisibility();
       },
@@ -612,16 +626,17 @@ export class ConfigStore {
 
   // ── Lifecycle ──────────────────────────────────────────────────
 
-  /** Re-read disk, reset session overrides + toggle state, re-sync deps. Called at session_start. */
-  reload(): void {
+  /**
+   * Re-read disk, reset the session layer + toggle state, re-sync deps. Called at session_start, with
+   * the session layer to keep when pi was reloaded.
+   */
+  reload(kept?: Partial<SessionLayer>): void {
     const loaded = this.io.load();
     this.globalRaw = loaded.global;
     this.projectRaw = loaded.project;
     this.projectStatus = loaded.projectStatus;
     this.rebuildEffective();
-    this.sessionOverrides = { default: null };
-    this.sessionConcurrencyLayer = {};
-    this.sessionShowCost = undefined;
+    this.session = { ...emptySessionLayer(), ...kept };
     this.lastToolsExpanded = undefined;
     this.syncAllDeps();
   }
@@ -671,7 +686,7 @@ export class ConfigStore {
   /** Write a model key (default or per-type) at the target layer; session writes are in-memory. */
   private setAgentModelKey(key: string, value: string | null, target: ConfigTarget): void {
     if (target === "session") {
-      this.sessionOverrides[key] = value;
+      this.session.models[key] = value;
       return;
     }
     this.setAgentLayerEntry(key, value, target);
@@ -680,7 +695,7 @@ export class ConfigStore {
   /** Write a concurrency value into the target layer, then persist and re-sync the manager. */
   private applyConcurrencyWrite(target: ConfigTarget, write: (layer: RawConcurrency) => void): void {
     if (target === "session") {
-      write(this.sessionConcurrencyLayer);
+      write(this.session.concurrency);
       this.applyConcurrency();
       return;
     }
@@ -778,7 +793,7 @@ export class ConfigStore {
     };
     this.clearAtTarget(
       target,
-      () => removeFrom(this.sessionConcurrencyLayer),
+      () => removeFrom(this.session.concurrency),
       (layer) => removeFrom(layer.concurrency),
       () => this.applyConcurrency(),
     );
