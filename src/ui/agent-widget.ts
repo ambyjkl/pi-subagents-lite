@@ -760,6 +760,8 @@ export class AgentWidget {
             : undefined;
       return firstLine(a.workflow.note) ?? produced ?? firstLine(a.workflow.progress?.at(-1)) ?? "thinking…";
     }
+    // No turn runs meanwhile, so the last response text would otherwise stay up for the whole summary.
+    if (a.execution.session?.isCompacting) return "compacting…";
     return bg ? describeActivity(bg.activeTools, bg.responseText, this.bashActivity(a, bg.activeTools)) : "thinking…";
   }
 

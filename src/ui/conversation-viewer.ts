@@ -13,6 +13,7 @@ import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-
 import {
   type Component,
   Input,
+  Loader,
   Markdown,
   matchesKey,
   type TUI,
@@ -22,7 +23,7 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { isActiveRecord, isLiveRecord, type AgentRecord } from "../types.ts";
+import { isActiveRecord, isLiveRecord, type AgentRecord, type CompactionReason } from "../types.ts";
 import { type SessionLike } from "../agents/usage.ts";
 import { extractText } from "../prompt/context.ts";
 import { finishedIconAndStatus } from "./status-line.ts";
@@ -199,6 +200,8 @@ export interface TranscriptNode {
  */
 export interface TranscriptSource extends Partial<SessionLike> {
   messages: TranscriptEntry[];
+  /** Whether the session is summarizing its context right now, for a viewer opened in the middle of it. */
+  readonly isCompacting?: boolean;
   subscribe(listener: (event?: AgentSessionEvent) => void): () => void;
 }
 
@@ -450,6 +453,8 @@ export class ConversationViewer implements Component {
   private toolPartialCalls = new Map<string, NestedToolCall[]>();
   /** Redraws the "Elapsed" readout once a second while a tool call is running. */
   private toolTimer: ReturnType<typeof setInterval> | undefined;
+  /** The spinner row under the transcript while the session compacts, like pi's own; it animates itself. */
+  private compactionLoader: Loader | undefined;
 
   /** Collapsed/expanded state the cached lines were rendered for; re-read from pi on every render. */
   private toolsExpanded = false;
@@ -521,6 +526,7 @@ export class ConversationViewer implements Component {
     this.keys = createViewerKeys(options.keybindings);
     this.toolsExpanded = this.toolDisplay.isExpanded?.() ?? false;
     this.seedRunningToolCalls();
+    if (source.isCompacting) this.showCompaction();
     this.unsubscribe = source.subscribe((event) => {
       try {
         this.handleSourceEvent(event);
@@ -593,8 +599,30 @@ export class ConversationViewer implements Component {
       // Session-level end-of-message (pi swaps the final message object
       // into the last slot at "done") — same refresh as the boundaries.
       this.refreshStreamingMessage();
+    } else if (event.type === "compaction_start") {
+      this.showCompaction(event.reason);
+    } else if (event.type === "compaction_end") {
+      // The event says so; the session's own isCompacting is still true while it is emitted.
+      this.hideCompaction();
+      this.scheduleRender();
     }
   }
+
+  private showCompaction(reason?: CompactionReason): void {
+    this.hideCompaction();
+    this.compactionLoader = new Loader(
+      this.tui,
+      (spinner) => this.theme.fg("accent", spinner),
+      (text) => this.theme.fg("muted", text),
+      reason === "overflow" ? "Context overflow detected, compacting..." : "Compacting context...",
+    );
+  }
+
+  private hideCompaction(): void {
+    this.compactionLoader?.stop();
+    this.compactionLoader = undefined;
+  }
+
   private ensureThinkingMd(): Markdown {
     if (!this.streamingThinkingMd) {
       this.streamingThinkingMd = new Markdown("", 1, 0, makeMarkdownTheme(this.theme), {
@@ -1258,6 +1286,7 @@ export class ConversationViewer implements Component {
   dispose(): void {
     this.closed = true;
     this.stopToolTimer();
+    this.hideCompaction();
     this.invalidate();
     if (this.renderTimer !== undefined) {
       clearTimeout(this.renderTimer);
@@ -1942,6 +1971,8 @@ export class ConversationViewer implements Component {
     if (this.streamingText.trim()) {
       lines.push(...this.ensureTextMd().render(width));
     }
+
+    if (this.compactionLoader) lines.push(...this.compactionLoader.render(width));
 
     return lines;
   }

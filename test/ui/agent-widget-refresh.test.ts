@@ -307,3 +307,16 @@ describe("widget redraw scheduling", () => {
     expect(host.widget.navSelect()).toBe(second);
   });
 });
+
+it("says an agent is compacting instead of repeating its last response", () => {
+  const agent = makeRunningAgent("a1", { withSession: true });
+  const session = Object.assign(agent.execution.session as object, { isCompacting: true });
+  const view = mount([agent], () => ({ activeTools: new Map(), responseText: "Reading the parser" }));
+  expect(view.lines.join("\n")).toContain("compacting…");
+  expect(view.lines.join("\n")).not.toContain("Reading the parser");
+
+  session.isCompacting = false;
+  view.widget.update();
+  expect(view.lines.join("\n")).toContain("Reading the parser");
+  view.widget.dispose();
+});

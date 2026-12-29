@@ -24,7 +24,7 @@
  * complete, and content only ever accumulates.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
+import { afterEach, describe, it, expect, vi, beforeEach } from "vite-plus/test";
 import type { TUI } from "@earendil-works/pi-tui";
 import type { AgentRecord } from "../../src/types.js";
 import { asAgentSession, asTui } from "../pi-boundaries.js";
@@ -33,14 +33,14 @@ import { defaultTheme } from "../mock-utils.js";
 const mockSubscribe = vi.fn<(listener: (event?: unknown) => void) => () => void>(() => () => {});
 const mockRequestRender = vi.fn();
 
-function pickImageApi(actual: typeof import("@earendil-works/pi-tui")) {
-  const { Image, getCapabilities, getImageDimensions, imageFallback, setCapabilities } = actual;
-  return { Image, getCapabilities, getImageDimensions, imageFallback, setCapabilities };
+function pickRealApi(actual: typeof import("@earendil-works/pi-tui")) {
+  const { Image, Loader, getCapabilities, getImageDimensions, imageFallback, setCapabilities } = actual;
+  return { Image, Loader, getCapabilities, getImageDimensions, imageFallback, setCapabilities };
 }
 
 vi.mock("@earendil-works/pi-tui", async (importActual) => ({
-  // Image rendering is pi-tui's own and pure; only text layout and input are faked.
-  ...pickImageApi(await importActual<typeof import("@earendil-works/pi-tui")>()),
+  // Image and spinner rendering are pi-tui's own; only text layout and input are faked.
+  ...pickRealApi(await importActual<typeof import("@earendil-works/pi-tui")>()),
   matchesKey: vi.fn(() => false),
   Input: class {
     focused = false;
@@ -297,3 +297,55 @@ describe("ConversationViewer streaming", () => {
 function count(haystack: string, needle: string): number {
   return haystack.split(needle).length - 1;
 }
+
+describe("ConversationViewer during compaction", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** A viewer on a session that may already be compacting when it opens. */
+  function open(isCompacting = false) {
+    let emit: (event: unknown) => void = () => {};
+    mockSubscribe.mockImplementation((cb) => {
+      emit = cb;
+      return () => {};
+    });
+    const messages: Msg[] = [{ role: "user", content: "do the thing" }];
+    const session = asAgentSession({ messages, subscribe: mockSubscribe, isCompacting });
+    const viewer = new ConversationViewer(makeTui(), session as never, makeRecord(session), defaultTheme, vi.fn());
+    return { viewer, emit: (event: unknown) => emit(event), render: () => viewer.render(80).join("\n") };
+  }
+
+  it("shows an animated row under the transcript until the compaction ends", () => {
+    vi.useFakeTimers();
+    const { viewer, emit, render } = open();
+    expect(render()).not.toContain("ompacting");
+
+    emit({ type: "compaction_start", reason: "threshold" });
+    const first = render();
+    expect(first.indexOf("Compacting context...")).toBeGreaterThan(first.indexOf("do the thing"));
+    mockRequestRender.mockClear();
+    vi.advanceTimersByTime(100);
+    expect(mockRequestRender).toHaveBeenCalled();
+    expect(render()).not.toBe(first);
+
+    emit({ type: "compaction_end", reason: "threshold", result: undefined, aborted: true, willRetry: false });
+    expect(render()).not.toContain("ompacting");
+    viewer.dispose();
+  });
+
+  it("names a context overflow", () => {
+    const { viewer, emit, render } = open();
+    emit({ type: "compaction_start", reason: "overflow" });
+    expect(render()).toContain("Context overflow detected, compacting...");
+    viewer.dispose();
+  });
+
+  it("shows a compaction already running when it opens, and stops animating once disposed", () => {
+    vi.useFakeTimers();
+    const { viewer, render } = open(true);
+    expect(render()).toContain("Compacting context...");
+    viewer.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
