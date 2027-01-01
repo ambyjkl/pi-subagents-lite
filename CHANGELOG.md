@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Messages from agents and Subagent notifications now end with `[End of automated message.]`, so a message you queue right behind one is not read as part of it.
 - A Subagent that finishes with no text output now reports `The subagent finished with no text output.` in its result and completion notification.
 - A running or queued agent keeps its session through an idle unload or reload on hosts with the session liveness registry.
 - The agent widget keeps every row on one terminal line, so a failed agent's multi-line error no longer paints over the rows below it.

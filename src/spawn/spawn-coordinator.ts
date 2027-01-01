@@ -5,7 +5,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { AgentRecord, AgentStatus, LiveView, SpawnConfig, ToolActivity } from "../types.ts";
 import type { AgentManager, ResumeInitiator, SpawnOptions } from "../agents/agent-manager.ts";
 import { buildAgentDetails, formatResultContent } from "../record-result.ts";
-import { NOT_WRITTEN_BY_USER } from "../agents/message-provenance.ts";
+import { frameAutomatedMessage, NOT_WRITTEN_BY_USER } from "../agents/message-provenance.ts";
 
 /**
  * spawn-coordinator.ts — Spawn-and-track coordination for subagents.
@@ -439,7 +439,10 @@ export class SpawnCoordinator {
       kind,
       label,
       status,
-      content: `[${KIND_LABEL[kind]} "${label}" ${record.id.slice(0, SHORT_ID_LENGTH)} ${status}. ${NOT_WRITTEN_BY_USER}]\n\n${body}`,
+      content: frameAutomatedMessage(
+        `[${KIND_LABEL[kind]} "${label}" ${record.id.slice(0, SHORT_ID_LENGTH)} ${status}. ${NOT_WRITTEN_BY_USER}]`,
+        body,
+      ),
       details,
       spawnCtx: record.execution.spawnCtx,
     };
@@ -475,7 +478,7 @@ export class SpawnCoordinator {
       pi.sendMessage(
         {
           customType: "subagent-result",
-          content: `[${label}. ${NOT_WRITTEN_BY_USER}]\n\n${body}`,
+          content: frameAutomatedMessage(`[${label}. ${NOT_WRITTEN_BY_USER}]`, body),
           details,
           display: true,
         },
@@ -508,7 +511,10 @@ export class SpawnCoordinator {
       pi.sendMessage(
         {
           customType: "subagent-result",
-          content: `[Subagent "${record.display.type}" ${shortId} resumed by the user. ${NOT_WRITTEN_BY_USER}]\n\n${RESUME_NOTICE}`,
+          content: frameAutomatedMessage(
+            `[Subagent "${record.display.type}" ${shortId} resumed by the user. ${NOT_WRITTEN_BY_USER}]`,
+            RESUME_NOTICE,
+          ),
           details,
           display: true,
         },

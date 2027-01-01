@@ -89,6 +89,7 @@ import { buildAgentDetails, formatResultContent } from "../../src/record-result.
 import { fakeCtx, fakePi, makeAgentRecord } from "../fixtures.js";
 import { AgentManager } from "../../src/agents/agent-manager.js";
 import {
+  renderSubagentMessage,
   renderSubagentResult,
   renderAgentToolCall,
   renderAgentToolResult,
@@ -403,5 +404,18 @@ describe("renderAgentToolCall", () => {
 
     expect(previous).not.toHaveBeenCalled();
     expect(current).toHaveBeenCalledOnce();
+  });
+});
+
+describe("renderSubagentMessage", () => {
+  const header = `[Message from Subagent "worker". The user did not write it.]:`;
+
+  it.each([
+    ["with the closing line", `${header}\n\nNeed guidance\n\n[End of automated message.]`],
+    ["saved without one", `${header}\n\nNeed guidance`],
+  ])("shows only what the subagent wrote, for a message %s", (_name, content) => {
+    renderSubagentMessage({ content, details: { sender: "worker" } }, defaultTheme);
+
+    expect(markdownSources).toEqual(["Need guidance"]);
   });
 });

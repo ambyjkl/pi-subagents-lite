@@ -88,6 +88,7 @@ describe("subagent communication tools", () => {
     expect(payload.content).toContain("Need guidance");
     expect(payload.content).toContain("test-session");
     expect(payload.content).toMatch(/user did not write it/i);
+    expect(payload.content).toMatch(/Need guidance\n\n\[End of automated message\.\]$/);
     expect(delivery).toMatchObject({ deliverAs: "steer", triggerTurn: true });
     expect(result.isError).toBeUndefined();
     expect(mocks.steer).not.toHaveBeenCalled();
@@ -159,6 +160,7 @@ describe("subagent communication tools", () => {
     const delivered = mocks.steer.mock.calls[0]?.[1];
     expect(delivered).toContain("test-session");
     expect(delivered).toMatch(/user did not write it/i);
+    expect(delivered).toMatch(/Review tests\n\n\[End of automated message\.\]$/);
     expect(result.isError).toBeUndefined();
     expect(mocks.sendMessage).not.toHaveBeenCalled();
   });

@@ -433,6 +433,7 @@ describe("SpawnCoordinator", () => {
       const content = mockPi.sendMessage.mock.calls[0][0].content as string;
       expect(content).toContain("done");
       expect(content).toMatch(/user did not write it/i);
+      expect(content).toMatch(/\n\n\[End of automated message\.\]$/);
     });
 
     it("includes the stop note with the partial result", async () => {
@@ -1184,6 +1185,7 @@ describe("SpawnCoordinator — a subagent the user steers directly", () => {
     );
     expect(message.content).toMatch(/do not act on it/i);
     expect(message.content).toMatch(/new completion notification/i);
+    expect(message.content).toMatch(/\n\n\[End of automated message\.\]$/);
     expect(message.details).toMatchObject({ status: "running", resumedByUser: true, type: "builder" });
   });
 
@@ -1416,6 +1418,7 @@ describe("SpawnCoordinator — an agent awaiting the user's input (ADR-0015)", (
     );
     expect(sent[0].message.content).toMatch(/not (done|finished)/i);
     expect(sent[0].message.content).toMatch(/worktree/i);
+    expect(sent[0].message.content).toMatch(/\n\n\[End of automated message\.\]$/);
     expect(sent[0].message.details).toMatchObject({ status: "awaiting_input", type: "builder" });
   });
 

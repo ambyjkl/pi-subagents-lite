@@ -8,7 +8,7 @@ import { Box, Container, Markdown, Spacer, Text, TruncatedText, type Component }
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import type { TextContent, ImageContent } from "@earendil-works/pi-ai";
 import type { SubagentMessageDetails } from "../agents/parent-message.ts";
-import { agentMessageHeader } from "../agents/message-provenance.ts";
+import { agentMessageHeader, END_OF_AUTOMATED_MESSAGE } from "../agents/message-provenance.ts";
 import type { Theme, ToolBg } from "./types.ts";
 import {
   buildStatsParts,
@@ -206,6 +206,11 @@ export function renderStatusLine(
   return new Text(`${icon} ${text}`, 0, 0);
 }
 
+/** A message saved before the closing line existed has none to remove. */
+function withoutSuffix(text: string, suffix: string): string {
+  return text.endsWith(suffix) ? text.slice(0, -suffix.length) : text;
+}
+
 /** Render parent-directed input using the originating agent's task heading. */
 export function renderSubagentMessage(
   message: { content?: string | (TextContent | ImageContent)[]; details?: SubagentMessageDetails },
@@ -240,7 +245,7 @@ export function renderSubagentMessage(
   );
   const body =
     header && text.startsWith(header)
-      ? text.slice(header.length)
+      ? withoutSuffix(text.slice(header.length), `\n\n${END_OF_AUTOMATED_MESSAGE}`)
       : legacyHeader && text.startsWith(legacyHeader)
         ? text.slice(legacyHeader.length)
         : text;
